@@ -85,6 +85,31 @@ class UpdateTest(unittest.TestCase):
             self.assertEqual(self.request("upgrade v1.1.0")["phase"], "recovered")
         self.assert_restored()
 
+    def test_docker_pins_manifest_digest_and_restores_previous_pin(self):
+        pin = manager.CONFIG / ".env"
+        pin.write_text("CC_IMAGE=previous\n")
+        manager.status({"mode": "docker", "version": "v1.0.0"}, "idle")
+        digest = "sha256:" + "a" * 64
+        data = (digest + "\n").encode()
+        manager.fetch.side_effect = [
+            b'{"tag_name":"v1.1.0"}',
+            f"{hashlib.sha256(data).hexdigest()}  image-digest.txt\n".encode(),
+            data,
+        ]
+        real_run = manager.run
+
+        def fake_run(*args):
+            if args[0] == "docker":
+                self.assertEqual(args, ("docker", "pull", manager.IMAGE + "@" + digest))
+            else:
+                real_run(*args)
+
+        with patch.object(manager, "run", fake_run):
+            self.assertEqual(self.request("upgrade v1.1.0")["phase"], "succeeded")
+            self.assertEqual(pin.read_text(), f"CC_IMAGE={manager.IMAGE}@{digest}\n")
+            self.assertEqual(self.request("rollback v1.0.0")["phase"], "succeeded")
+            self.assertEqual(pin.read_text(), "CC_IMAGE=previous\n")
+
     def test_bad_checksum_or_request_never_stops_service(self):
         manager.fetch.side_effect = [b'{"tag_name":"v1.1.0"}', b"bad checksum", b"new"]
         with patch.object(manager.traceback, "print_exc"):
