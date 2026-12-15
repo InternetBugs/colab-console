@@ -299,28 +299,73 @@ func (h *HostToolchain) ReadAsset(name string) ([]byte, error) {
 }
 
 func (h *HostToolchain) EnsureAccountHelperPath() (string, error) {
+	return h.ensureScript("account_helper.py")
+}
+
+func (h *HostToolchain) ensureScript(name string) (string, error) {
 	if h.AssetsDir != "" {
-		p := filepath.Join(h.AssetsDir, "account_helper.py")
+		p := filepath.Join(h.AssetsDir, name)
 		if !fileExists(p) {
-			return "", fmt.Errorf("缺失 account_helper.py: %s", p)
+			return "", fmt.Errorf("缺失 %s: %s", name, p)
 		}
 		return p, nil
 	}
-	raw, err := fs.ReadFile(h.AssetsFS, "assets/account_helper.py")
+	raw, err := h.ReadAsset(name)
 	if err != nil {
-		return "", fmt.Errorf("无法读取内置 account_helper.py: %w", err)
+		return "", fmt.Errorf("无法读取内置 %s: %w", name, err)
 	}
 	targetDir := filepath.Join(h.DataDir, "runtime")
-	if err := os.MkdirAll(targetDir, 0o755); err != nil {
+	if err := os.MkdirAll(targetDir, 0o700); err != nil {
 		return "", err
 	}
-	target := filepath.Join(targetDir, "account_helper.py")
-	if existing, err := os.ReadFile(target); err != nil || !bytes.Equal(existing, raw) {
-		if err := os.WriteFile(target, raw, 0o600); err != nil {
-			return "", err
+	target := filepath.Join(targetDir, name)
+	if existing, err := os.ReadFile(target); err == nil && bytes.Equal(existing, raw) {
+		return target, nil
+	}
+	tmp, err := os.CreateTemp(targetDir, ".script-*")
+	if err != nil {
+		return "", err
+	}
+	defer os.Remove(tmp.Name())
+	_, writeErr := tmp.Write(raw)
+	if err := tmp.Close(); err != nil {
+		return "", err
+	}
+	if writeErr != nil {
+		return "", writeErr
+	}
+	return target, os.Rename(tmp.Name(), target)
+}
+
+// Both the interactive OAuth process and non-interactive CLI calls must load
+// the same backend. Fail before starting Python if the module is unavailable.
+func (h *HostToolchain) commandEnv(overrides map[string]string) ([]string, error) {
+	env := h.BuildEnv(overrides)
+	if runtime.GOOS != "linux" {
+		return env, nil
+	}
+	enabled := false
+	var pythonPath string
+	for _, entry := range env {
+		if entry == "COLAB_CONSOLE_KEYRING=1" {
+			enabled = true
+		}
+		if value, ok := strings.CutPrefix(entry, "PYTHONPATH="); ok && value != "" {
+			pythonPath = string(os.PathListSeparator) + value
 		}
 	}
-	return target, nil
+	if !enabled {
+		return env, nil
+	}
+	module, err := h.ensureScript("console_keyring.py")
+	if err != nil {
+		return nil, err
+	}
+	return append(env,
+		"PYTHONPATH="+filepath.Dir(module)+pythonPath,
+		"PYTHON_KEYRING_BACKEND=console_keyring.ConsoleKeyring",
+		"COLAB_STUDIO_DATA_DIR="+h.DataDir,
+	), nil
 }
 
 func strPtrOrNil(s string) *string {
@@ -431,7 +476,11 @@ func (h *HostToolchain) KillChild(cmd *exec.Cmd) {
 
 func (h *HostToolchain) SpawnManaged(bin string, args []string, envOverrides map[string]string) (*exec.Cmd, io.WriteCloser, io.ReadCloser, io.ReadCloser, error) {
 	cmd := exec.Command(bin, args...)
-	cmd.Env = h.BuildEnv(envOverrides)
+	env, err := h.commandEnv(envOverrides)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	cmd.Env = env
 	setProcessGroup(cmd)
 
 	stdin, err := cmd.StdinPipe()
@@ -459,7 +508,11 @@ func (h *HostToolchain) Untrack(cmd *exec.Cmd) {
 
 func (h *HostToolchain) RunCommand(bin string, args []string, opts RunOptions) (CommandResult, error) {
 	cmd := exec.Command(bin, args...)
-	cmd.Env = h.BuildEnv(opts.Env)
+	env, err := h.commandEnv(opts.Env)
+	if err != nil {
+		return CommandResult{}, err
+	}
+	cmd.Env = env
 	setProcessGroup(cmd)
 
 	if opts.Stdin != "" {

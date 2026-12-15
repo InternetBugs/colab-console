@@ -56,6 +56,8 @@ def emit(obj):
 
 
 def _keyring():
+    if sys.platform == "linux" and os.getenv("COLAB_CONSOLE_KEYRING") == "1":
+        os.environ["PYTHON_KEYRING_BACKEND"] = "console_keyring.ConsoleKeyring"
     try:
         import keyring  # noqa: PLC0415
     except Exception as exc:  # noqa: BLE001
