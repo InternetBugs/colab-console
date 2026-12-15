@@ -151,6 +151,10 @@ type RealBackend struct {
 	inFlightTunnels map[string]*tunnelFlight
 
 	mu                    sync.RWMutex
+	busy                  map[string]int
+	heartbeat             map[string]bool
+	disposed              bool
+	done                  chan struct{}
 	accounts              []types.AccountSummary
 	activeAccountID       *string
 	sessions              []types.SessionInfo
@@ -192,6 +196,9 @@ func NewRealBackend(opts Options) *RealBackend {
 	plugs, _ := plugins.LoadAllPlugins(bfs, paths.UserPluginsDir(h.DataDir))
 
 	b := &RealBackend{
+		busy:                  make(map[string]int),
+		heartbeat:             make(map[string]bool),
+		done:                  make(chan struct{}),
 		Host:                  h,
 		cli:                   cli.NewClient(h),
 		bundledFS:             bfs,
@@ -558,9 +565,11 @@ func (b *RealBackend) syncAll() types.AppStateSnapshot {
 
 	b.checkSecretPresence()
 	b.refreshUsage()
-	b.syncSessionsFromAccounts()
+	confirmed := b.syncSessionsFromAccounts()
 	b.monitorRuntimes()
-	b.reattachSessions("")
+	if stored.ActiveID != nil && confirmed[*stored.ActiveID] {
+		b.reattachSessions("")
+	}
 
 	b.mu.Lock()
 	b.lastSyncedAt = time.Now().UTC().Format(time.RFC3339Nano)
@@ -697,7 +706,7 @@ func (b *RealBackend) refreshUsage() types.AppStateSnapshot {
 	return snap
 }
 
-func (b *RealBackend) syncSessionsFromAccounts() {
+func (b *RealBackend) syncSessionsFromAccounts() map[string]bool {
 	b.mu.RLock()
 	ids := make([]string, len(b.accounts))
 	accEmails := make(map[string]string, len(b.accounts))
@@ -720,7 +729,7 @@ func (b *RealBackend) syncSessionsFromAccounts() {
 		b.mu.Lock()
 		b.sessions = make([]types.SessionInfo, 0)
 		b.mu.Unlock()
-		return
+		return nil
 	}
 
 	var assignRes struct {
@@ -737,13 +746,13 @@ func (b *RealBackend) syncSessionsFromAccounts() {
 		} `json:"accounts"`
 	}
 	if err := b.cli.RunAccountHelper("assignments", ids, "", &assignRes); err != nil || !assignRes.OK {
-		return
+		return nil
 	}
 
 	nextSessions := make([]types.SessionInfo, 0)
 	confirmed := make(map[string]bool)
 	for _, row := range assignRes.Accounts {
-		if !row.OK {
+		if !row.OK || row.Assignments == nil {
 			continue
 		}
 		confirmed[row.ID] = true
@@ -812,12 +821,23 @@ func (b *RealBackend) syncSessionsFromAccounts() {
 
 	// Missing or failed rows are inconclusive. Keep ownership and live runs.
 	for _, previous := range prevMap {
-		if !confirmed[previous.AccountID] {
+		if _, known := accEmails[previous.AccountID]; known && !confirmed[previous.AccountID] {
 			nextSessions = append(nextSessions, previous)
 		}
 	}
 	b.reconcileRuntimes(confirmed, nextSessions)
 	activeSessionNames := make(map[string]bool)
+	replaced := make(map[string]bool)
+	for _, prev := range prevMap {
+		if prev.IsOrphan || !confirmed[prev.AccountID] {
+			continue
+		}
+		for _, current := range nextSessions {
+			if current.Name == prev.Name && current.AccountID == prev.AccountID && current.Endpoint != prev.Endpoint {
+				replaced[runtimeKey(prev.AccountID, prev.Name)] = true
+			}
+		}
+	}
 	for _, s := range nextSessions {
 		if !s.IsOrphan {
 			activeSessionNames[runtimeKey(s.AccountID, s.Name)] = true
@@ -828,12 +848,14 @@ func (b *RealBackend) syncSessionsFromAccounts() {
 	b.sessions = nextSessions
 	clear(b.mcpRuntimeIDBySession)
 	for _, run := range b.runs {
-		if confirmed[run.AccountID] && !activeSessionNames[runtimeKey(run.AccountID, run.SessionName)] && liveRun(run.State) {
+		key := runtimeKey(run.AccountID, run.SessionName)
+		if confirmed[run.AccountID] && (replaced[key] || !activeSessionNames[key]) && liveRun(run.State) {
 			b.finishRunLocked(run, "failed", "运行时已离线，请手动重新部署")
 		}
 	}
 	for k, pt := range b.publicTunnels {
-		if !activeSessionNames[runtimeKey(pt.AccountID, pt.SessionName)] {
+		key := runtimeKey(pt.AccountID, pt.SessionName)
+		if replaced[key] || !activeSessionNames[key] {
 			delete(b.publicTunnels, k)
 		}
 	}
@@ -842,7 +864,7 @@ func (b *RealBackend) syncSessionsFromAccounts() {
 		entry.mu.Lock()
 		sn := runtimeKey(entry.info.AccountID, entry.info.SessionName)
 		entry.mu.Unlock()
-		if !activeSessionNames[sn] {
+		if replaced[sn] || !activeSessionNames[sn] {
 			toKill = append(toKill, entry)
 			delete(b.localTunnels, id)
 		}
@@ -866,7 +888,7 @@ func (b *RealBackend) syncSessionsFromAccounts() {
 			for _, s := range b.sessions {
 				if s.AccountID == activeAcc.ID && !s.IsOrphan {
 					for _, rt := range rtRes.Runtimes {
-						if strings.Contains(rt.Name, s.Endpoint) {
+						if path.Base(rt.Name) == s.Endpoint {
 							b.mcpRuntimeIDBySession[s.Name] = rt.Name
 							break
 						}
@@ -876,6 +898,7 @@ func (b *RealBackend) syncSessionsFromAccounts() {
 			b.mu.Unlock()
 		}
 	}
+	return confirmed
 }
 
 func (b *RealBackend) AdoptActiveAccount(label string) (types.AppStateSnapshot, error) {
@@ -1175,6 +1198,9 @@ func (b *RealBackend) CancelAddAccount() types.AppStateSnapshot {
 func (b *RealBackend) UseAccount(accountID string) (types.AppStateSnapshot, error) {
 	b.lifecycleMu.Lock()
 	defer b.lifecycleMu.Unlock()
+	if err := b.checkDeployment(); err != nil && errors.Is(err, errDeploying) {
+		return b.GetStateSnapshot(), err
+	}
 	return b.useAccount(accountID)
 }
 
@@ -1237,6 +1263,11 @@ func (b *RealBackend) RemoveAccount(accountID string) (types.AppStateSnapshot, e
 		Error *cli.HelperError `json:"error"`
 	}
 	args := append([]string{accountID}, known...)
+	for _, rec := range b.runtimes {
+		if rec.AccountID == accountID {
+			return b.GetStateSnapshot(), errors.New("请先释放该账号下的应用实例，再移除账号")
+		}
+	}
 	if err := b.cli.RunAccountHelper("remove", args, "", &res); err != nil {
 		return types.AppStateSnapshot{}, err
 	}
@@ -1300,6 +1331,9 @@ func (b *RealBackend) ProvisionSession(spec types.ProvisionSpec) (types.SessionI
 	defer b.deployMu.Unlock()
 	b.lifecycleMu.Lock()
 	defer b.lifecycleMu.Unlock()
+	if err := b.checkDeployment(); err != nil {
+		return types.SessionInfo{}, err
+	}
 	return b.provisionSession(spec)
 }
 
@@ -1500,6 +1534,17 @@ print("` + markerJSON + `" + json.dumps({"gpu": name, "vram_mib": mem}))
 	if created.Endpoint == "" {
 		return created, fmt.Errorf("会话 %s 创建后未在列表中出现", baseName)
 	}
+	if isCancelled() {
+		return types.SessionInfo{}, errors.New("用户已取消创建会话")
+	}
+	if trialBudget > 0 {
+		b.refreshUsage()
+		b.monitorRuntimes()
+		if allocated.StopReason != "" {
+			allocated = nil // monitorRuntimes already attempted release.
+			return types.SessionInfo{}, errors.New("验证预算已触发，请查看实例释放状态")
+		}
+	}
 	b.emitState()
 	return created, nil
 }
@@ -1656,7 +1701,7 @@ func (b *RealBackend) OpenLocalTunnel(sessionName string, vmPort int, localPort 
 	b.mu.RLock()
 	var sess *types.SessionInfo
 	for _, s := range b.sessions {
-		if s.Name == sessionName {
+		if s.Name == sessionName && b.activeAccountID != nil && s.AccountID == *b.activeAccountID {
 			cp := s
 			sess = &cp
 			break
@@ -1667,7 +1712,7 @@ func (b *RealBackend) OpenLocalTunnel(sessionName string, vmPort int, localPort 
 		entry.mu.Lock()
 		inf := entry.info
 		entry.mu.Unlock()
-		if inf.SessionName == sessionName && inf.VMPort == vmPort && inf.Status == "connected" {
+		if sess != nil && inf.AccountID == sess.AccountID && inf.SessionName == sessionName && inf.VMPort == vmPort && inf.Status == "connected" {
 			b.mu.RUnlock()
 			return inf, nil
 		}
@@ -1686,16 +1731,8 @@ func (b *RealBackend) OpenLocalTunnel(sessionName string, vmPort int, localPort 
 	}
 
 	cfgPath := b.sessionConfigFor(sess.AccountID)
-	rawStore, err := os.ReadFile(cfgPath)
-	if err != nil {
-		return types.LocalTunnel{}, errors.New("会话状态文件不存在，拒绝执行 ssh 以防误开机")
-	}
-	var storeMap map[string]any
-	if err := json.Unmarshal(rawStore, &storeMap); err != nil {
-		return types.LocalTunnel{}, errors.New("会话状态文件损坏，拒绝执行 ssh 以防误开机")
-	}
-	if _, exists := storeMap[sessionName]; !exists {
-		return types.LocalTunnel{}, fmt.Errorf("状态文件中缺少会话 %q，已拦截启动以防误创建按量计费实例", sessionName)
+	if configuredEndpoint(cfgPath, sessionName) != sess.Endpoint || sess.Endpoint == "" {
+		return types.LocalTunnel{}, fmt.Errorf("会话 %q 的实例地址已改变，请刷新后重试", sessionName)
 	}
 
 	key := fmt.Sprintf("%s:%d", sessionName, vmPort)
@@ -1967,7 +2004,7 @@ func (b *RealBackend) OpenPublicTunnel(sessionName string, vmPort int) (types.Pu
 	b.mu.RLock()
 	var sess *types.SessionInfo
 	for _, s := range b.sessions {
-		if s.Name == sessionName {
+		if s.Name == sessionName && b.activeAccountID != nil && s.AccountID == *b.activeAccountID {
 			cp := s
 			sess = &cp
 			break
@@ -2106,7 +2143,7 @@ func (b *RealBackend) syncEndpointTunnelURLsLocked() {
 				entry.mu.Lock()
 				inf := entry.info
 				entry.mu.Unlock()
-				if inf.SessionName == run.SessionName && inf.VMPort == ep.VMPort && inf.Status == "connected" {
+				if run.State == "ready" && inf.AccountID == run.AccountID && inf.SessionName == run.SessionName && inf.VMPort == ep.VMPort && inf.Status == "connected" {
 					cp := inf
 					found = &cp
 					break
@@ -2119,7 +2156,7 @@ func (b *RealBackend) syncEndpointTunnelURLsLocked() {
 				ep.LocalTunnelID = ""
 				ep.LocalURL = ""
 			}
-			if pub, ok := b.publicTunnels[fmt.Sprintf("%s:%d", run.SessionName, ep.VMPort)]; ok {
+			if pub, ok := b.publicTunnels[fmt.Sprintf("%s:%d", run.SessionName, ep.VMPort)]; ok && run.State == "ready" && pub.AccountID == run.AccountID {
 				ep.PublicURL = pub.URL + ep.Path
 			} else {
 				ep.PublicURL = ""
@@ -2150,16 +2187,12 @@ func (b *RealBackend) ImportPlugin(sourceDir string) (types.PluginManifest, erro
 
 func (b *RealBackend) ExecuteCodeOnSession(sessionName, code string, timeoutS int) (host.CommandResult, error) {
 	b.mu.RLock()
-	var sessAcc string
+	var accountID, endpoint string
 	for _, s := range b.sessions {
-		if s.Name == sessionName {
-			sessAcc = s.AccountID
+		if s.Name == sessionName && !s.IsOrphan && b.activeAccountID != nil && s.AccountID == *b.activeAccountID {
+			accountID, endpoint = s.AccountID, s.Endpoint
 			break
 		}
-	}
-	accountID := sessAcc
-	if accountID == "" && b.activeAccountID != nil {
-		accountID = *b.activeAccountID
 	}
 	var acc *types.AccountSummary
 	for _, a := range b.accounts {
@@ -2174,8 +2207,8 @@ func (b *RealBackend) ExecuteCodeOnSession(sessionName, code string, timeoutS in
 	mcpTarget := b.mcpRuntimeIDBySession[sessionName]
 	b.mu.RUnlock()
 
-	if accountID == "" {
-		return host.CommandResult{}, errors.New("未选择活动账号")
+	if accountID == "" || endpoint == "" || configuredEndpoint(b.sessionConfigFor(accountID), sessionName) != endpoint {
+		return host.CommandResult{}, errors.New("当前账号的实例地址已失效，请同步后手动重试")
 	}
 
 	if (transport == "colab-mcp" || (transport == "auto" && acc != nil && acc.APIStatus == "ok")) && mcpTarget != "" {
@@ -2214,6 +2247,15 @@ func (b *RealBackend) ExecuteCodeOnSession(sessionName, code string, timeoutS in
 }
 
 func (b *RealBackend) StartRun(req types.RunStartRequest) (types.PluginRun, error) {
+	if req.OpenPublicTunnel {
+		return types.PluginRun{}, errors.New("匿名公网隧道已禁用")
+	}
+	if !b.deployMu.TryLock() {
+		return types.PluginRun{}, errDeploying
+	}
+	defer b.deployMu.Unlock()
+	b.lifecycleMu.Lock()
+	defer b.lifecycleMu.Unlock()
 	plugs := b.ListPlugins()
 	var manifest *types.PluginManifest
 	for i := range plugs {
@@ -2237,61 +2279,60 @@ func (b *RealBackend) StartRun(req types.RunStartRequest) (types.PluginRun, erro
 	oauthPath := b.settings.OAuthClientPath
 	b.mu.RUnlock()
 
-	sessionName := req.SessionName
-	autoCreatedSession := false
-	if sessionName == "" {
-		spec := types.ProvisionSpec{
-			AccountID:       req.AccountID,
-			Accelerator:     manifest.Provision.Accelerator,
-			HighMem:         manifest.Provision.HighMem,
-			MinVramMib:      manifest.Provision.MinVramMib,
-			MaxAttempts:     3,
-			AutoStopMinutes: defAutoStop,
-			IdleStopMinutes: defIdleStop,
+	spec := types.ProvisionSpec{
+		AccountID:       req.AccountID,
+		Accelerator:     manifest.Provision.Accelerator,
+		HighMem:         manifest.Provision.HighMem,
+		MinVramMib:      manifest.Provision.MinVramMib,
+		MaxAttempts:     3,
+		AutoStopMinutes: defAutoStop,
+		IdleStopMinutes: defIdleStop,
+	}
+	if req.Provision != nil {
+		if req.Provision.AccountID != nil {
+			spec.AccountID = *req.Provision.AccountID
 		}
-		if req.Provision != nil {
-			if req.Provision.Accelerator != nil {
-				spec.Accelerator = *req.Provision.Accelerator
-			}
-			if req.Provision.HighMem != nil {
-				spec.HighMem = *req.Provision.HighMem
-			}
-			if req.Provision.MinVramMib != nil {
-				spec.MinVramMib = *req.Provision.MinVramMib
-			}
-			if req.Provision.MaxAttempts != nil {
-				spec.MaxAttempts = *req.Provision.MaxAttempts
-			}
-			if req.Provision.AutoStopMinutes != nil {
-				spec.AutoStopMinutes = *req.Provision.AutoStopMinutes
-			}
-			if req.Provision.IdleStopMinutes != nil {
-				spec.IdleStopMinutes = *req.Provision.IdleStopMinutes
-			}
+		if req.Provision.Name != nil {
+			spec.Name = *req.Provision.Name
 		}
-		sess, err := b.ProvisionSession(spec)
-		if err != nil {
+		if req.Provision.Accelerator != nil {
+			spec.Accelerator = *req.Provision.Accelerator
+		}
+		if req.Provision.HighMem != nil {
+			spec.HighMem = *req.Provision.HighMem
+		}
+		if req.Provision.MinVramMib != nil {
+			spec.MinVramMib = *req.Provision.MinVramMib
+		}
+		if req.Provision.MaxAttempts != nil {
+			spec.MaxAttempts = *req.Provision.MaxAttempts
+		}
+		if req.Provision.AutoStopMinutes != nil {
+			spec.AutoStopMinutes = *req.Provision.AutoStopMinutes
+		}
+		if req.Provision.IdleStopMinutes != nil {
+			spec.IdleStopMinutes = *req.Provision.IdleStopMinutes
+		}
+	}
+	sess, autoCreatedSession, err := b.sessionForRun(req, spec)
+	if err != nil {
+		return types.PluginRun{}, err
+	}
+	sessionName := sess.Name
+	runID := "run-" + randHex(4)
+	if rec := b.runtimes[runtimeKey(sess.AccountID, sess.Endpoint)]; rec != nil {
+		rec.CurrentRun = runID
+		if autoCreatedSession {
+			rec.DeployingRun = runID
+		}
+		if err := b.saveRuntimes(); err != nil {
+			rec.CurrentRun = ""
+			if autoCreatedSession {
+				err = errors.Join(err, b.releaseRuntime(sess.AccountID, sess.Endpoint, "部署记录写入失败"))
+			}
 			return types.PluginRun{}, err
 		}
-		sessionName = sess.Name
-		autoCreatedSession = true
 	}
-
-	b.mu.RLock()
-	var sess *types.SessionInfo
-	for _, s := range b.sessions {
-		if s.Name == sessionName {
-			cp := s
-			sess = &cp
-			break
-		}
-	}
-	b.mu.RUnlock()
-	if sess == nil {
-		return types.PluginRun{}, fmt.Errorf("未找到会话 %q", sessionName)
-	}
-
-	runID := "run-" + randHex(4)
 	runDir := "/root/.colab-studio/runs/" + runID
 	scriptB64 := base64.StdEncoding.EncodeToString([]byte(manifest.ScriptContent))
 
@@ -2459,14 +2500,13 @@ print(%q + json.dumps({"pid": p.pid}))
 `, string(runDirLit), string(scriptBaseLit), string(scriptB64Lit), string(doubleEncodedMeta), markerJSON))
 
 	cfgPath := b.sessionConfigFor(sess.AccountID)
-	if _, err := b.cli.ExecPython(sessionName, launcherCode, cfgPath, oauthPath, envVars, 30); err != nil {
-		b.mu.Lock()
-		runObj.State = "failed"
-		runObj.Message = err.Error()
-		runObj.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
-		b.mu.Unlock()
-		b.emitState()
-		return b.snapshotRun(runID), nil
+	launched, launchErr := b.cli.ExecPython(sessionName, launcherCode, cfgPath, oauthPath, envVars, 30)
+	var proc struct {
+		PID int `json:"pid"`
+	}
+	line, ok := firstMarkerLine(launched.Stdout)
+	if launchErr == nil && (!ok || json.Unmarshal([]byte(line), &proc) != nil || proc.PID <= 1) {
+		launchErr = errors.New("无法确认部署进程已启动")
 	}
 
 	if len(secretValues) > 0 {
@@ -2481,11 +2521,19 @@ print(%q + json.dumps({"pid": p.pid}))
 		}
 	}
 
+	if launchErr != nil {
+		b.mu.Lock()
+		b.finishRunLocked(runObj, "failed", redactText(launchErr.Error(), secretValues))
+		b.mu.Unlock()
+		b.deploymentFinished(runID, false)
+		b.emitState()
+		return b.snapshotRun(runID), nil
+	}
 	autoForward := defAutoForward
 	if req.AutoForwardLocal != nil {
 		autoForward = *req.AutoForwardLocal
 	}
-	b.startRunPolling(runID, autoForward, req.OpenPublicTunnel)
+	b.startRunPolling(runID, autoForward)
 	return b.snapshotRun(runID), nil
 }
 
@@ -2501,21 +2549,32 @@ func (b *RealBackend) snapshotRun(runID string) types.PluginRun {
 	return types.PluginRun{}
 }
 
-func (b *RealBackend) startRunPolling(runID string, autoForwardLocal, openPublicTunnel bool) {
+func (b *RealBackend) startRunPolling(runID string, autoForwardLocal bool) {
 	ctx, cancel := context.WithCancel(context.Background())
 	b.mu.Lock()
-	if prev, ok := b.runPollCancels[runID]; ok {
-		prev()
+	if b.runPollCancels[runID] != nil || b.disposed {
+		b.mu.Unlock()
+		cancel()
+		return
 	}
 	b.runPollCancels[runID] = cancel
 	b.mu.Unlock()
 
 	pollOnce := func() (done bool) {
+		b.lifecycleMu.Lock()
+		defer b.lifecycleMu.Unlock()
+		if ctx.Err() != nil {
+			return true
+		}
 		b.mu.RLock()
 		run, exists := b.runs[runID]
-		if !exists || (run.State != "starting" && run.State != "running") {
+		if !exists || b.disposed || (run.State != "starting" && run.State != "running") {
 			b.mu.RUnlock()
 			return true
+		}
+		if b.activeAccountID == nil || *b.activeAccountID != run.AccountID {
+			b.mu.RUnlock()
+			return false
 		}
 		sessName := run.SessionName
 		offset := b.runLogOffsets[runID]
@@ -2536,7 +2595,8 @@ try:
     pid = meta.get("pid")
     if pid:
         os.kill(int(pid), 0)
-        alive = True
+        with open(f"/proc/{int(pid)}/stat") as fh:
+            alive = fh.read().rsplit(")", 1)[1].split()[0] not in ("Z", "X")
 except Exception:
     pass
 lp = os.path.join(run_dir, "run.log")
@@ -2550,16 +2610,18 @@ print(%q + json.dumps({"status": st, "alive": alive, "log": log_chunk, "offset":
 `, string(runDirLit), offset, offset, markerJSON))
 
 		res, err := b.ExecuteCodeOnSession(sessName, code, 20)
+		if ctx.Err() != nil {
+			return true
+		}
 		if err != nil {
 			var cliErr *cli.ColabCliError
 			if errors.As(err, &cliErr) && cliErr.Kind == cli.ErrSessionGone {
 				b.mu.Lock()
 				if r, ok := b.runs[runID]; ok {
-					r.State = "failed"
-					r.Message = "Colab 运行时已丢失"
-					r.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+					b.finishRunLocked(r, "failed", "运行时已离线，请手动重新部署")
 				}
 				b.mu.Unlock()
+				b.deploymentFinished(runID, false)
 				b.emitState()
 				return true
 			}
@@ -2624,12 +2686,12 @@ print(%q + json.dumps({"status": st, "alive": alive, "log": log_chunk, "offset":
 				r.Outputs = st.Outputs
 			}
 
-			if st.State == "ready" {
+			if st.State == "ready" && payload.Alive {
 				r.State = "ready"
 				needReadyTunnels = true
 				epsSnapshot = append([]types.RunEndpointInfo(nil), r.Endpoints...)
 				done = true
-			} else if st.State == "failed" {
+			} else if st.State == "failed" || !payload.Alive {
 				r.State = "failed"
 				done = true
 			} else {
@@ -2641,8 +2703,15 @@ print(%q + json.dumps({"status": st, "alive": alive, "log": log_chunk, "offset":
 			done = true
 		}
 		r.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+		if done {
+			delete(b.runSecrets, runID)
+			delete(b.runLogOffsets, runID)
+		}
 		b.mu.Unlock()
 
+		if done {
+			b.deploymentFinished(runID, needReadyTunnels)
+		}
 		if needReadyTunnels {
 			if autoForwardLocal {
 				seenPorts := make(map[int]bool)
@@ -2653,9 +2722,7 @@ print(%q + json.dumps({"status": st, "alive": alive, "log": log_chunk, "offset":
 					}
 				}
 			}
-			if openPublicTunnel && len(epsSnapshot) > 0 {
-				_, _ = b.OpenPublicTunnel(sessName, epsSnapshot[0].VMPort)
-			}
+
 			b.mu.Lock()
 			b.syncEndpointTunnelURLsLocked()
 			b.mu.Unlock()
@@ -2691,48 +2758,25 @@ print(%q + json.dumps({"status": st, "alive": alive, "log": log_chunk, "offset":
 }
 
 func (b *RealBackend) CancelRun(runID string) (types.AppStateSnapshot, error) {
-	b.mu.Lock()
-	r, exists := b.runs[runID]
-	if !exists {
-		b.mu.Unlock()
-		return types.AppStateSnapshot{}, fmt.Errorf("未找到部署任务: %s", runID)
+	b.lifecycleMu.Lock()
+	defer b.lifecycleMu.Unlock()
+	run := b.snapshotRun(runID)
+	if run.RunID == "" {
+		return b.GetStateSnapshot(), fmt.Errorf("未找到部署任务 %s", runID)
 	}
-	if cancel, ok := b.runPollCancels[runID]; ok {
-		cancel()
-		delete(b.runPollCancels, runID)
+	if !liveRun(run.State) {
+		return b.GetStateSnapshot(), nil
 	}
-	sessName := r.SessionName
-	accID := r.AccountID
-	autoCreated := r.AutoCreatedSession
-	b.mu.Unlock()
-
-	metaPathLit, _ := json.Marshal(fmt.Sprintf("/root/.colab-studio/runs/%s/meta.json", runID))
-	code := strings.TrimSpace(fmt.Sprintf(`
-import json, os, signal
-p = %s
-if os.path.exists(p):
-    try:
-        pid = json.load(open(p)).get("pid")
-        if pid:
-            os.killpg(int(pid), signal.SIGTERM)
-    except Exception:
-        pass
-`, string(metaPathLit)))
-	_, _ = b.ExecuteCodeOnSession(sessName, code, 15)
-
-	b.mu.Lock()
-	if cur, ok := b.runs[runID]; ok {
-		cur.State = "cancelled"
-		cur.Message = "用户已取消部署"
-		cur.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	if run.AutoCreatedSession {
+		for _, s := range b.GetStateSnapshot().Sessions {
+			if s.AccountID == run.AccountID && s.Name == run.SessionName && s.ManagedByApp {
+				err := b.releaseRuntime(s.AccountID, s.Endpoint, "取消部署")
+				return b.GetStateSnapshot(), err
+			}
+		}
 	}
-	b.mu.Unlock()
-
-	if autoCreated {
-		_, _ = b.StopSession(sessName, "", accID)
-	}
-	b.emitState()
-	return b.GetStateSnapshot(), nil
+	err := b.stopModel(run)
+	return b.GetStateSnapshot(), err
 }
 
 func (b *RealBackend) ReattachSessions(targetSession string) types.AppStateSnapshot {
@@ -2747,6 +2791,9 @@ func (b *RealBackend) reattachSessions(targetSession string) types.AppStateSnaps
 	candidates := make([]types.SessionInfo, 0)
 	for _, s := range b.sessions {
 		if !s.IsOrphan && b.activeAccountID != nil && s.AccountID == *b.activeAccountID {
+			if rec := b.runtimes[runtimeKey(s.AccountID, s.Endpoint)]; rec != nil && rec.StopReason != "" {
+				continue
+			}
 			if targetSession == "" || s.Name == targetSession {
 				candidates = append(candidates, s)
 			}
@@ -2775,6 +2822,8 @@ for mp in sorted(glob.glob("/root/.colab-studio/runs/*/meta.json")):
     rdir = os.path.dirname(mp)
     try:
         meta = json.load(open(mp))
+        if meta.get("stopped"):
+            continue
     except Exception:
         continue
     st = None
@@ -2787,7 +2836,8 @@ for mp in sorted(glob.glob("/root/.colab-studio/runs/*/meta.json")):
     if pid:
         try:
             os.kill(int(pid), 0)
-            alive = True
+            with open(f"/proc/{int(pid)}/stat") as fh:
+                alive = fh.read().rsplit(")", 1)[1].split()[0] not in ("Z", "X")
         except Exception:
             pass
     tail = []
@@ -2867,12 +2917,30 @@ print(%q + json.dumps(res))
 			continue
 		}
 
+		rec := b.runtimes[runtimeKey(sess.AccountID, sess.Endpoint)]
+		if rec != nil {
+			rec.discovered = true
+			if rec.DeployingRun != "" {
+				found := false
+				for _, remote := range info.Runs {
+					if remote.Meta.RunID == rec.DeployingRun {
+						found = true
+						break
+					}
+				}
+				if !found {
+					b.deploymentFinished(rec.DeployingRun, false)
+					continue
+				}
+			}
+		}
 		var runningToPoll []string
+		completed := make(map[string]bool)
 		var readyTunnelPorts []int
 
 		b.mu.Lock()
 		for i := range b.sessions {
-			if b.sessions[i].Name == sess.Name {
+			if b.sessions[i].AccountID == sess.AccountID && b.sessions[i].Endpoint == sess.Endpoint {
 				if info.GPU != nil && *info.GPU != "" {
 					b.sessions[i].GpuName = *info.GPU
 				}
@@ -2932,7 +3000,7 @@ print(%q + json.dumps(res))
 
 		for _, r := range info.Runs {
 			runID := r.Meta.RunID
-			if runID == "" {
+			if runID == "" || path.Base(runID) != runID || runID == ".." {
 				continue
 			}
 			var resolvedState string
@@ -2957,7 +3025,16 @@ print(%q + json.dumps(res))
 				}
 			}
 
+			if rec != nil && rec.CurrentRun == "" && liveRun(resolvedState) {
+				rec.CurrentRun = runID
+			}
 			restored, exists := b.runs[runID]
+			if exists && (!liveRun(restored.State) || b.runPollCancels[runID] != nil || restored.AccountID != sess.AccountID || restored.SessionName != sess.Name) {
+				continue
+			}
+			if resolvedState != "running" {
+				completed[runID] = resolvedState == "ready"
+			}
 			if !exists {
 				pName := r.Meta.PluginName
 				if pName == nil {
@@ -2977,12 +3054,10 @@ print(%q + json.dumps(res))
 						outputs = r.Status.Outputs
 					}
 				}
-				if msg == "" {
-					if resolvedState == "failed" {
-						msg = "检测到历史部署进程已退出"
-					} else {
-						msg = "已从 VM 自动恢复接管"
-					}
+				if resolvedState == "failed" && statusState != "failed" {
+					msg = "模型进程已退出，请手动重新部署"
+				} else if msg == "" {
+					msg = "已从 VM 自动恢复接管"
 				}
 				tail := r.Tail
 				if tail == nil {
@@ -3021,7 +3096,11 @@ print(%q + json.dumps(res))
 				}
 				b.runs[runID] = restored
 			} else {
-				restored.State = resolvedState
+				if resolvedState == "failed" {
+					b.finishRunLocked(restored, "failed", "模型进程已退出，请手动重新部署")
+				} else {
+					restored.State = resolvedState
+				}
 				if len(r.Tail) > 0 && len(restored.Logs) == 0 {
 					restored.Logs = append([]string(nil), r.Tail...)
 				}
@@ -3038,8 +3117,11 @@ print(%q + json.dumps(res))
 		}
 		b.mu.Unlock()
 
+		for rid, ready := range completed {
+			b.deploymentFinished(rid, ready)
+		}
 		for _, rid := range runningToPoll {
-			b.startRunPolling(rid, autoForward, false)
+			b.startRunPolling(rid, autoForward)
 		}
 		seenPorts := make(map[int]bool)
 		for _, p := range readyTunnelPorts {
@@ -3052,6 +3134,7 @@ print(%q + json.dumps(res))
 
 	b.mu.Lock()
 	b.syncEndpointTunnelURLsLocked()
+	b.evaluateCostGuardsLocked()
 	snap := b.buildSnapshotLocked()
 	b.mu.Unlock()
 	b.emitState()
@@ -3061,6 +3144,7 @@ print(%q + json.dumps(res))
 func (b *RealBackend) ProxyRunRequest(w http.ResponseWriter, r *http.Request, runID string, subPath string) {
 	b.mu.RLock()
 	run, exists := b.runs[runID]
+	exists = exists && run.State == "ready" && b.activeAccountID != nil && *b.activeAccountID == run.AccountID
 	var ep *types.RunEndpointInfo
 	if exists {
 		for i := range run.Endpoints {
@@ -3085,7 +3169,7 @@ func (b *RealBackend) ProxyRunRequest(w http.ResponseWriter, r *http.Request, ru
 			entry.mu.Lock()
 			inf := entry.info
 			entry.mu.Unlock()
-			if inf.SessionName == sessionName && inf.VMPort == ep.VMPort && inf.Status == "connected" {
+			if inf.AccountID == run.AccountID && inf.SessionName == sessionName && inf.VMPort == ep.VMPort && inf.Status == "connected" {
 				cp := inf
 				local = &cp
 				break
@@ -3102,6 +3186,8 @@ func (b *RealBackend) ProxyRunRequest(w http.ResponseWriter, r *http.Request, ru
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Run has no endpoint"})
 		return
 	}
+	b.SetBusy(sessionName, true)
+	defer b.SetBusy(sessionName, false)
 	if local == nil {
 		opened, err := b.OpenLocalTunnel(sessionName, ep.VMPort, 0)
 		if err != nil {
@@ -3207,6 +3293,12 @@ func (b *RealBackend) GenerateSshKey() (bool, string, string, error) {
 
 func (b *RealBackend) Dispose() {
 	b.mu.Lock()
+	if b.disposed {
+		b.mu.Unlock()
+		return
+	}
+	b.disposed = true
+	close(b.done)
 	for id, cancel := range b.runPollCancels {
 		cancel()
 		delete(b.runPollCancels, id)

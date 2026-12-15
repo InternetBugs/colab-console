@@ -30,6 +30,8 @@ var errDeploying = errors.New("已有部署任务进行中，请等待完成或�
 // A local CLI entry can also be imported. Only our own allocation creates a
 // record. Never transfer its budget or pending stop to a new VM of the same name.
 type runtimeRecord struct {
+	CurrentRun   string `json:"currentRun,omitempty"`
+	discovered   bool
 	AccountID    string    `json:"accountId"`
 	Endpoint     string    `json:"endpoint"`
 	Name         string    `json:"name"`
