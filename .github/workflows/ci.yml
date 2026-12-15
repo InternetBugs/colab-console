@@ -24,7 +24,7 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.23"
+          go-version: "1.26"
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -42,7 +42,4 @@ jobs:
           go test -v -race ./...
 
       - name: Cross-compile release binaries
-        run: |
-          GOOS=darwin GOARCH=arm64 go build -o /tmp/colab-studio-darwin-arm64 ./cmd/colab-studio
-          GOOS=linux GOARCH=amd64 go build -o /tmp/colab-studio-linux-amd64 ./cmd/colab-studio
-          GOOS=windows GOARCH=amd64 go build -o /tmp/colab-studio-windows-amd64.exe ./cmd/colab-studio
+        run: make linux
