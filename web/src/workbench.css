@@ -17,6 +17,7 @@ html.dark .workbench {
 }
 .workbench *, .workbench *::before, .workbench *::after { box-sizing: border-box; }
 .workbench :is(h2, h3, p, pre) { margin: 0; }
+.workbench form { margin: 0; }
 .workbench h2 { font-size: 17px; line-height: 1.45; font-weight: 650; }
 .workbench h3 { font-size: 15px; line-height: 1.5; font-weight: 650; }
 .workbench :is(small, .wb-muted) { color: var(--muted); font-size: 12px; font-weight: 400; }
@@ -194,5 +195,5 @@ html.dark .workbench {
   .workbench .wb-editor { width: 100vw; border-radius: 0; }
   .workbench .wb-editor form { height: 100dvh; max-height: 100dvh; }
   .workbench .wb-editor-body { flex: 1; }
-  .workbench .wb-editor :is(header, footer, fieldset) { padding: 12px 15px; }
+  .workbench .wb-editor :is(header, footer, .wb-editor-body) { padding: 12px 15px; }
 }

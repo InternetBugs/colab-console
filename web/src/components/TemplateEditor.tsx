@@ -233,7 +233,7 @@ export function TemplateEditor({ template, state, busy, error, close, save, depl
           <h2 id="wb-editor-title">{template.name || "新建模板"}</h2>
           <button className="wb-icon wb-push" type="button" aria-label="关闭配置" onClick={close} disabled={locked}><X size={19} /></button>
         </header>
-        <fieldset disabled={locked} className="wb-editor-body">
+        <div inert={locked} className="wb-editor-body">
           <div className="wb-grid">
             <label>模板名称 *<input required value={draft.name} onChange={e => update({ name: e.target.value })} /></label>
             <label>API 模型别名<input value={draft.alias} placeholder="自动生成" onChange={e => update({ alias: e.target.value })} /></label>
@@ -312,7 +312,7 @@ export function TemplateEditor({ template, state, busy, error, close, save, depl
               {sessions.map(s => <option key={s.name} value={s.name}>{s.name} / {s.gpuName || s.accelerator}</option>)}
             </select></label>
           </section>
-        </fieldset>
+        </div>
         <footer className="wb-stack">
           {(validation || error) && <Notice error message={validation || error} />}
           <div className="wb-wrap">
