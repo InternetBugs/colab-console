@@ -10,11 +10,13 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/BurntSushi/toml"
+	"github.com/echohuhu/colab-studio/internal/quant"
 	"github.com/echohuhu/colab-studio/internal/types"
 )
 
@@ -666,17 +668,13 @@ func ValidateRunInputs(manifest types.PluginManifest, rawInputs map[string]any) 
 			out[def.ID] = b
 		case "select":
 			s := fmt.Sprint(raw)
-			if len(def.Options) > 0 {
-				found := false
-				for _, opt := range def.Options {
-					if opt == s {
-						found = true
-						break
-					}
+			// GGUF inspection supplies additional choices beyond the manifest presets.
+			if manifest.Bundled && manifest.ID == "llama-cpp" && def.ID == "quant" {
+				if err := validateLlamaQuant(s, rawInputs); err != nil {
+					return nil, err
 				}
-				if !found {
-					return nil, fmt.Errorf("参数 %s 的值 %q 不在可选项中", def.ID, s)
-				}
+			} else if len(def.Options) > 0 && !slices.Contains(def.Options, s) {
+				return nil, fmt.Errorf("参数 %s 的值 %q 不在可选项中", def.ID, s)
 			}
 			out[def.ID] = s
 		case "hf-model":
@@ -695,6 +693,26 @@ func ValidateRunInputs(manifest types.PluginManifest, rawInputs map[string]any) 
 		}
 	}
 	return out, nil
+}
+
+func validateLlamaQuant(label string, inputs map[string]any) error {
+	if strings.EqualFold(label, "auto") {
+		return nil
+	}
+	if !quant.IsQuantLabel(label) {
+		return fmt.Errorf("无法识别 GGUF 量化版本 %q，请重新选择量化版本或使用 auto", label)
+	}
+	// Direct downloads and Drive sources override the repository filename.
+	filename, _ := inputs["filename"].(string)
+	modelURL, _ := inputs["model_url"].(string)
+	driveSource, _ := inputs["drive_source"].(string)
+	if strings.TrimSpace(modelURL) == "" && strings.TrimSpace(driveSource) == "" {
+		fileLabel := quant.QuantLabel(strings.TrimSpace(filename))
+		if fileLabel != "" && !strings.EqualFold(fileLabel, label) {
+			return fmt.Errorf("所选量化版本 %s 与模型文件的 %s 不匹配，请重新选择量化版本", label, fileLabel)
+		}
+	}
+	return nil
 }
 
 var commitSHA = regexp.MustCompile(`^[a-fA-F0-9]{40}$`)

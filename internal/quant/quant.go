@@ -254,10 +254,17 @@ func PickMmproj(mmprojFiles []types.GgufFileEntry, preference string) *types.Ggu
 	return &chosen
 }
 
+func baseQuantToken(label string) string {
+	label = strings.TrimPrefix(strings.ToUpper(label), "NOMTP-")
+	return strings.TrimPrefix(label, "UD-")
+}
+
+func IsQuantLabel(label string) bool {
+	return IsQuantToken(baseQuantToken(label))
+}
+
 func IsLowBitVariant(v types.GgufVariant) bool {
-	q := v.Quant
-	q = strings.TrimPrefix(q, "NOMTP-")
-	q = strings.TrimPrefix(q, "UD-")
+	q := baseQuantToken(v.Quant)
 	for _, prefix := range lowBitPrefixes {
 		if strings.HasPrefix(q, prefix) {
 			return true

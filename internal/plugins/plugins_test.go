@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	colabstudio "github.com/echohuhu/colab-studio"
+	"github.com/echohuhu/colab-studio/internal/quant"
+	"github.com/echohuhu/colab-studio/internal/types"
 )
 
 func TestLoadBundledEmbeddedPlugins(t *testing.T) {
@@ -34,6 +36,53 @@ func TestLoadBundledEmbeddedPlugins(t *testing.T) {
 	}
 	if !llamaFound {
 		t.Fatalf("llama-cpp not found")
+	}
+}
+
+func TestLlamaQuantFromRepository(t *testing.T) {
+	llama, err := ValidatePluginFS(colabstudio.EmbeddedFS, "plugins/llama-cpp", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	variants, _ := quant.GroupGgufFiles([]types.GgufFileEntry{
+		{Path: "model-UD-Q2_K_XL.gguf", Size: 8000},
+		{Path: "IQ2/model-noMTP-UD-IQ2_XXS-00001-of-00002.gguf", Size: 4000},
+		{Path: "IQ2/model-noMTP-UD-IQ2_XXS-00002-of-00002.gguf", Size: 3000},
+	})
+	if len(variants) != 2 {
+		t.Fatalf("expected two selectable variants, got %v", variants)
+	}
+	for _, v := range variants {
+		inputs := map[string]any{"quant": v.Quant, "filename": v.Files[0]}
+		got, err := ValidateRunInputs(llama, inputs)
+		if err != nil || got["quant"] != v.Quant || got["filename"] != v.Files[0] {
+			t.Errorf("selected %s: got %v, err %v", v.Quant, got, err)
+		}
+	}
+	for _, inputs := range []map[string]any{
+		{"quant": "ud-q2_k_xl"},
+		{"quant": "auto", "filename": "model-UD-Q2_K_XL.gguf"},
+		{"quant": "Q4_K_M"},
+		{"quant": "UD-Q2_K_XL", "filename": "old-Q4_0.gguf", "drive_source": "model-UD-Q2_K_XL.gguf"},
+	} {
+		if _, err := ValidateRunInputs(llama, inputs); err != nil {
+			t.Errorf("rejected valid inputs %v: %v", inputs, err)
+		}
+	}
+	for _, inputs := range []map[string]any{
+		{"quant": "invalid"},
+		{"quant": "UD-UD-Q2_K_XL"},
+		{"quant": "model-UD-Q2_K_XL.gguf"},
+		{"quant": "UD-Q2_K_XL", "filename": "model-Q4_0.gguf"},
+		{"quant": "auto", "kv": "UD-Q2_K_XL", "filename": "model-UD-Q2_K_XL.gguf"},
+	} {
+		if _, err := ValidateRunInputs(llama, inputs); err == nil {
+			t.Errorf("accepted invalid inputs %v", inputs)
+		}
+	}
+	llama.ID = "custom"
+	if _, err := ValidateRunInputs(llama, map[string]any{"quant": "NOMTP-UD-IQ2_XXS"}); err == nil {
+		t.Error("other plugins must enforce their own quant options")
 	}
 }
 
