@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"path"
 	"regexp"
 	"strings"
 	"time"
@@ -105,6 +106,8 @@ type InspectOptions struct {
 	HfEndpoint  string
 	ProxyURL    string
 	Quant       string
+	Revision    string
+	LazyMode    string
 	Ctx         int
 	Kv          string
 	MmprojPref  string
@@ -131,6 +134,27 @@ type httpFatalError struct {
 
 func (e *httpFatalError) Error() string { return e.msg }
 
+// The llama.cpp worker leaves Qwen4's dedicated embedding shard on disk.
+// Keep the download sizes intact for the template editor.
+func residentVariants(variants []types.GgufVariant, files []types.GgufFileEntry, lazyMode string) []types.GgufVariant {
+	if lazyMode == "off" {
+		return variants
+	}
+	sizes := make(map[string]int64, len(files))
+	for _, file := range files {
+		sizes[file.Path] = file.Size
+	}
+	resident := append([]types.GgufVariant(nil), variants...)
+	for i, variant := range resident {
+		shards := variant.Files
+		if len(shards) == 2 && strings.HasPrefix(strings.ToLower(path.Base(shards[0])), "qwen4-35b-a3b-") &&
+			sizes[shards[1]] == 11_520_258_240 {
+			resident[i].Size = sizes[shards[0]]
+		}
+	}
+	return resident
+}
+
 func InspectRepo(rawRepo string, opts InspectOptions) (types.HfRepoInspection, error) {
 	repo, err := ValidateRepoID(rawRepo)
 	if err != nil {
@@ -141,6 +165,14 @@ func InspectRepo(rawRepo string, opts InspectOptions) (types.HfRepoInspection, e
 		mmprojPref = "auto"
 	}
 
+	revision := strings.TrimSpace(opts.Revision)
+	if revision == "" {
+		revision = "main"
+	}
+	if revision == "." || revision == ".." {
+		return types.HfRepoInspection{}, errors.New("无效的仓库版本")
+	}
+	revision = url.PathEscape(revision)
 	finalize := func(source string, files []types.GgufFileEntry, meta types.GgufMetadata, warning string, gated bool) types.HfRepoInspection {
 		variants, mmprojFiles := quant.GroupGgufFiles(files)
 		chosen := quant.PickMmproj(mmprojFiles, mmprojPref)
@@ -151,7 +183,8 @@ func InspectRepo(rawRepo string, opts InspectOptions) (types.HfRepoInspection, e
 			p := chosen.Path
 			chosenPath = &p
 		}
-		matrix := quant.EstimateMatrixForGpus(variants, meta, opts.Quant, opts.Ctx, opts.Kv, mmBytes)
+		resident := residentVariants(variants, files, opts.LazyMode)
+		matrix := quant.EstimateMatrixForGpus(resident, meta, opts.Quant, opts.Ctx, opts.Kv, mmBytes)
 		if files == nil {
 			files = make([]types.GgufFileEntry, 0)
 		}
@@ -172,7 +205,7 @@ func InspectRepo(rawRepo string, opts InspectOptions) (types.HfRepoInspection, e
 	if !opts.OfflineOnly {
 		client := proxy.NewHTTPClient(opts.ProxyURL, 8*time.Second)
 		for _, cand := range candidateOrigins(opts.HfEndpoint) {
-			treeURL := fmt.Sprintf("%s/api/models/%s/tree/main?recursive=true", cand.origin, repo)
+			treeURL := fmt.Sprintf("%s/api/models/%s/tree/%s?recursive=true", cand.origin, repo, revision)
 			req, err := http.NewRequest(http.MethodGet, treeURL, nil)
 			if err != nil {
 				continue
@@ -187,7 +220,7 @@ func InspectRepo(rawRepo string, opts InspectOptions) (types.HfRepoInspection, e
 
 			if resp.StatusCode == http.StatusNotFound {
 				return types.HfRepoInspection{}, &httpFatalError{
-					msg: fmt.Sprintf("Hugging Face 上未找到仓库 %s (HTTP 404)", repo),
+					msg: fmt.Sprintf("Hugging Face 上未找到仓库 %s 或版本 %s (HTTP 404)", repo, revision),
 				}
 			}
 			if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
@@ -242,7 +275,7 @@ func InspectRepo(rawRepo string, opts InspectOptions) (types.HfRepoInspection, e
 				for i, p := range parts {
 					parts[i] = url.PathEscape(p)
 				}
-				headerURL := fmt.Sprintf("%s/%s/resolve/main/%s", cand.origin, repo, strings.Join(parts, "/"))
+				headerURL := fmt.Sprintf("%s/%s/resolve/%s/%s", cand.origin, repo, revision, strings.Join(parts, "/"))
 				if hreq, err := http.NewRequest(http.MethodGet, headerURL, nil); err == nil {
 					setCommonHeaders(hreq, opts.HfToken)
 					hreq.Header.Set("Range", "bytes=0-2097151")
@@ -262,7 +295,7 @@ func InspectRepo(rawRepo string, opts InspectOptions) (types.HfRepoInspection, e
 		}
 	}
 
-	if preset, ok := CuratedPresets[repo]; ok {
+	if preset, ok := CuratedPresets[repo]; ok && revision == "main" {
 		warn := "无法直连 Hugging Face / 镜像站，已降级为内置预置元数据估算显存"
 		if opts.OfflineOnly {
 			warn = "演示模式：使用内置预置元数据计算显存矩阵"

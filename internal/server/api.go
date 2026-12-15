@@ -374,6 +374,8 @@ func mountAPIRoutes(mux *http.ServeMux, b *backend.RealBackend) {
 			hfToken = b.GetOptionalSecret("hf_token")
 		}
 		res, err := hf.InspectRepo(repo, hf.InspectOptions{
+			Revision:   q.Get("revision"),
+			LazyMode:   q.Get("lazy_mode"),
 			HfToken:    hfToken,
 			HfEndpoint: snap.Settings.HfEndpoint,
 			ProxyURL:   snap.Settings.ProxyURL,
