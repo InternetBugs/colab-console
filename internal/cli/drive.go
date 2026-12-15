@@ -156,3 +156,8 @@ func (c *Client) TransferFile(session, local, remote string, upload bool, opts R
 	}
 	return nil
 }
+
+func (c *Client) RemoveTempFile(session, remote string, opts RunColabOptions) {
+	opts.Timeout = 20 * time.Second
+	_, _ = c.runColab([]string{"rm", "-s", session, remote}, opts)
+}

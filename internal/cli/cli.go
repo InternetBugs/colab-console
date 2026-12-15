@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"regexp"
@@ -163,6 +164,7 @@ func NewClient(h *host.HostToolchain) *Client {
 }
 
 type RunColabOptions struct {
+	Context         context.Context
 	ConfigPath      string
 	OAuthClientPath string
 	Stdin           string
@@ -195,6 +197,7 @@ func (c *Client) runColab(args []string, opts RunColabOptions) (host.CommandResu
 		timeout = 60 * time.Second
 	}
 	res, err := c.host.RunCommand(bin, fullArgs, host.RunOptions{
+		Context:            opts.Context,
 		Stdin:              opts.Stdin,
 		Timeout:            timeout,
 		AbortOnStderrMatch: oauthPromptRe,
@@ -247,6 +250,10 @@ func (c *Client) StopSession(name string, configPath string, oauthClientPath str
 }
 
 func (c *Client) ExecPython(sessionName string, code string, configPath string, oauthClientPath string, env map[string]string, timeoutS int) (host.CommandResult, error) {
+	return c.ExecPythonContext(context.Background(), sessionName, code, configPath, oauthClientPath, env, timeoutS)
+}
+
+func (c *Client) ExecPythonContext(ctx context.Context, sessionName string, code string, configPath string, oauthClientPath string, env map[string]string, timeoutS int) (host.CommandResult, error) {
 	args := []string{"exec", "-s", sessionName}
 	if timeoutS > 0 {
 		args = append(args, "--timeout", strconv.Itoa(timeoutS))
@@ -266,6 +273,7 @@ func (c *Client) ExecPython(sessionName string, code string, configPath string, 
 		t = 60
 	}
 	return c.runColab(args, RunColabOptions{
+		Context:         ctx,
 		ConfigPath:      configPath,
 		OAuthClientPath: oauthClientPath,
 		Stdin:           code,

@@ -3,6 +3,7 @@ package host
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"io/fs"
@@ -42,6 +43,7 @@ type CommandResult struct {
 }
 
 type RunOptions struct {
+	Context            context.Context
 	Stdin              string
 	Env                map[string]string
 	Timeout            time.Duration
@@ -517,7 +519,11 @@ func (h *HostToolchain) Untrack(cmd *exec.Cmd) {
 }
 
 func (h *HostToolchain) RunCommand(bin string, args []string, opts RunOptions) (CommandResult, error) {
-	cmd := exec.Command(bin, args...)
+	ctx := opts.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cmd := exec.CommandContext(ctx, bin, args...)
 	env, err := h.commandEnv(opts.Env)
 	if err != nil {
 		return CommandResult{}, err
@@ -605,6 +611,9 @@ func (h *HostToolchain) RunCommand(bin string, args []string, opts RunOptions) (
 
 	h.untrackChild(cmd)
 
+	if err := ctx.Err(); err != nil {
+		return CommandResult{}, err
+	}
 	abortedMu.Lock()
 	wasAborted := abortedByPattern
 	abortedMu.Unlock()
