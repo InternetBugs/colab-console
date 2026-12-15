@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/echohuhu/colab-studio/internal/host"
+	"github.com/echohuhu/colab-studio/internal/types"
 )
 
 func newExecClient(t *testing.T, script string) *Client {
@@ -24,6 +25,32 @@ func newExecClient(t *testing.T, script string) *Client {
 	h := host.New(host.Options{DataDir: dir, ColabBin: bin})
 	t.Cleanup(h.Dispose)
 	return NewClient(h)
+}
+
+func TestNewSessionTimeout(t *testing.T) {
+	client := newExecClient(t, `#!/bin/sh
+case "$3" in
+  deadline) exit 124 ;;
+  read) echo "[colab] Allocation request for A100 timed out." >&2 ;;
+  unavailable) echo "[colab] Backend returned HTTP 503 while allocating A100." >&2 ;;
+esac
+exit 1
+`)
+	for _, tc := range []struct {
+		name string
+		kind ErrorKind
+		text string
+	}{
+		{"deadline", ErrAllocationTimeout, "10 分钟"},
+		{"read", ErrAllocationTimeout, "请求超时"},
+		{"unavailable", ErrAllocationRefused, "HTTP 503"},
+	} {
+		err := client.NewSession(tc.name, types.AcceleratorA100, false, "", "")
+		var failure *ColabCliError
+		if !errors.As(err, &failure) || failure.Kind != tc.kind || !strings.Contains(failure.Message, tc.text) {
+			t.Errorf("%s: %v", tc.name, err)
+		}
+	}
 }
 
 func TestExecKernelTimeout(t *testing.T) {

@@ -24,6 +24,7 @@ const (
 	ErrAuthRequired      ErrorKind = "AuthRequired"
 	ErrNotEntitled       ErrorKind = "NotEntitled"
 	ErrAllocationRefused ErrorKind = "AllocationRefused"
+	ErrAllocationTimeout ErrorKind = "AllocationTimeout"
 	ErrSshBusy           ErrorKind = "SshBusy"
 	ErrConnectionLost    ErrorKind = "ConnectionLost"
 	ErrSessionGone       ErrorKind = "SessionGone"
@@ -45,7 +46,7 @@ var sessionLineRe = regexp.MustCompile(`^\[([^\]]+)\]\s+(\S+)\s*\|\s*(.+)$`)
 var (
 	reNotEntitled  = regexp.MustCompile(`(?i)Backend rejected accelerator|not have quota|entitlement`)
 	reAllocRef     = regexp.MustCompile(`(?i)Allocation refused|TooManyAssignments|412`)
-	reAllocHTTP    = regexp.MustCompile(`(?i)Backend returned HTTP (502|503|504) while allocating`)
+	reAllocHTTP    = regexp.MustCompile(`(?i)Backend returned HTTP (502|503|504) while allocating(?: ([a-z0-9]+))?`)
 	reAllocTimeout = regexp.MustCompile(`(?i)Allocation request for .+ timed out`)
 	reSshBusy      = regexp.MustCompile(`(?i)429|Already-active SSH session`)
 	reConnLost     = regexp.MustCompile(`(?m)^RuntimeError: Connection was lost\.\r?$`)
@@ -132,9 +133,13 @@ func ClassifyCliFailure(stdout string, stderr string, exitCode int) *ColabCliErr
 		}
 	}
 	if match := reAllocHTTP.FindStringSubmatch(combined); match != nil {
+		hardware := ""
+		if match[2] != "" {
+			hardware = " " + match[2] + " "
+		}
 		return &ColabCliError{
 			Kind:    ErrAllocationRefused,
-			Message: fmt.Sprintf("Colab 暂时无法分配实例（HTTP %s），请稍后重试。", match[1]),
+			Message: fmt.Sprintf("Colab 暂时无法分配%s实例（HTTP %s）", hardware, match[1]),
 		}
 	}
 	if reNotEntitled.MatchString(combined) {
@@ -146,7 +151,7 @@ func ClassifyCliFailure(stdout string, stderr string, exitCode int) *ColabCliErr
 	if reAllocRef.MatchString(combined) {
 		return &ColabCliError{
 			Kind:    ErrAllocationRefused,
-			Message: "Colab 拒绝分配（可能并发会话已满或暂时无空闲卡），请释放旧会话或稍后重试",
+			Message: "Colab 拒绝分配，可能已达到并发上限或暂时没有空闲卡",
 		}
 	}
 	if reSshBusy.MatchString(combined) {
@@ -257,6 +262,10 @@ func (c *Client) ListSessions(configPath string, oauthClientPath string) ([]Pars
 	return ParseSessionsOutput(res.Stdout), nil
 }
 
+// colab new can spend 4 × 120s on allocation requests and 10+20+40s
+// backing off. Allow time for startup and the CLI's same-request checks too.
+const AllocationTimeout = 10 * time.Minute
+
 func (c *Client) NewSession(name string, acc types.Accelerator, highMem bool, configPath string, oauthClientPath string) error {
 	args := []string{"new", "-s", name}
 	if acc == types.AcceleratorV5E1 || acc == types.AcceleratorV6E1 {
@@ -270,12 +279,18 @@ func (c *Client) NewSession(name string, acc types.Accelerator, highMem bool, co
 	res, err := c.runColab(args, RunColabOptions{
 		ConfigPath:      configPath,
 		OAuthClientPath: oauthClientPath,
-		Timeout:         180 * time.Second,
+		Timeout:         AllocationTimeout,
 	})
-	if res.ExitCode == 124 || reAllocTimeout.MatchString(res.Stderr) {
+	if res.ExitCode == 124 {
 		return &ColabCliError{
-			Kind:    ErrOther,
-			Message: "等待 Colab 分配实例超时。请先同步运行实例，确认分配结果后再重试。",
+			Kind:    ErrAllocationTimeout,
+			Message: fmt.Sprintf("等待 Colab 分配实例超时（%d 分钟）", AllocationTimeout/time.Minute),
+		}
+	}
+	if err != nil && reAllocTimeout.MatchString(res.Stderr) {
+		return &ColabCliError{
+			Kind:    ErrAllocationTimeout,
+			Message: "Colab 分配请求超时",
 		}
 	}
 	return err
