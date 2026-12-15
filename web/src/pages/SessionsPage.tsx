@@ -67,7 +67,7 @@ export default function SessionsPage({ state, info }: { state: AppStateSnapshot;
           <div className="cc-actions">
             <StopButton session={s} />
             {!s.isOrphan && (
-              <a className="cc-btn" href="#drive/mount">
+              <a className="cc-btn" href="#drive">
                 管理 Drive
               </a>
             )}

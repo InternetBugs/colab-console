@@ -97,7 +97,7 @@ class Drive:
                 name = entry["name"]
                 if parent is None or not name or re.search(r"[/\\\x00-\x1f]", name):
                     continue
-                if (not parent and name not in DIRECTORIES) or (parent and name.startswith(".")):
+                if not parent and name not in DIRECTORIES or parent and name.startswith("."):
                     continue
                 key = f"{parent}/{name}" if parent else name
                 if key in seen:
@@ -178,8 +178,7 @@ class Drive:
                     self.pins[marker] = body
                 elif not req["pinned"] and marker in self.pins:
                     existing = self.pins[marker]
-                    if (not existing.get("ownedByMe") or existing.get("size", "0") != "0"
-                            or existing["mimeType"].startswith("application/vnd.google-apps.")):
+                    if not existing.get("ownedByMe") or existing.get("size") != "0" or existing["mimeType"] == FOLDER:
                         raise DriveError("固定标记异常，请检查 Drive 中的 .pins 目录。")
                     self.trash(existing)
                     del self.pins[marker]
@@ -197,7 +196,7 @@ class Drive:
         if (not name.lower().endswith(".json") or name.startswith(".") or re.search(r"[/\\\x00-\x1f]", name)
                 or not isinstance(workflow, dict)):
             raise DriveError("请选择 JSON 格式的工作流文件。")
-        raw = json.dumps(workflow, ensure_ascii=False, separators=(",", ":")).encode()
+        raw = json.dumps(workflow, ensure_ascii=False).encode()
         if len(raw) > 2 << 20:
             raise DriveError("工作流文件请控制在 2 MiB 以内。")
         if "workflows/" + name in self.files:
@@ -310,7 +309,7 @@ def check_cache(model, files, vault):
         status = "missing"
         if found:
             actual = int(found["size"])
-            if not actual or (size and actual != size) or (digest and found.get("sha256Checksum", digest) != digest):
+            if not actual or size and actual != size or digest and found.get("sha256Checksum", digest) != digest:
                 status = "mismatch"
             elif digest and found.get("sha256Checksum"):
                 status = "verified"
@@ -347,9 +346,7 @@ def run(action, req, vault):
 def dispatch(action, req, vault):
     service = vault.VAULT_SERVICE
     if action == "configure":
-        web = req["client"].get("web") if isinstance(req["client"], dict) else None
-        if not isinstance(web, dict):
-            raise DriveError("请导入 Google Cloud 下载的 Web 应用 OAuth 客户端 JSON。")
+        web = req["client"].get("web", {})
         client_id = web.get("client_id", "")
         secret = web.get("client_secret", "")
         if not re.fullmatch(r"[\w.-]+\.apps\.googleusercontent\.com", client_id) or not secret:
@@ -392,13 +389,7 @@ def dispatch(action, req, vault):
         state["reconnect"] = bool(raw)
         return state
     state["connected"] = True
-    try:
-        drive.scan()
-    except DriveError as exc:
-        if action != "list":
-            raise
-        state.update(connected=False, reconnect=True, problem=str(exc))
-        return state
+    drive.scan()
     if action == "check":
         state["checks"] = check_cache(req["model"], drive.files, vault)
         return state
