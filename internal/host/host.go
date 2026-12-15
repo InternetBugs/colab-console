@@ -304,6 +304,11 @@ func (h *HostToolchain) EnsureAccountHelperPath() (string, error) {
 	return h.ensureScript("account_helper.py")
 }
 
+func (h *HostToolchain) EnsureDriveAPI() error {
+	_, err := h.ensureScript("drive_api.py")
+	return err
+}
+
 func (h *HostToolchain) ensureScript(name string) (string, error) {
 	if h.AssetsDir != "" {
 		p := filepath.Join(h.AssetsDir, name)

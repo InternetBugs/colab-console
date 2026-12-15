@@ -325,6 +325,8 @@ def op_remove(args):
     if raw and saved and (raw == saved or same_identity(raw, saved)):
         if match_known(raw, [k for k in args[1:] if k != args[0]]) is None:
             raise Fail("invalid_input", "cannot remove the active account", field="account")
+    if kr_get(VAULT_SERVICE, "drive:" + args[0]):
+        kr_delete(VAULT_SERVICE, "drive:" + args[0])
     kr_delete(VAULT_SERVICE, user)
     return {}
 
@@ -834,7 +836,17 @@ def op_rollback_add(args):
     return {"restored": True}
 
 
+def op_drive(args):
+    from drive_api import DriveError, run
+
+    try:
+        return run(args[0], json.load(sys.stdin.buffer), sys.modules[__name__])
+    except DriveError as exc:
+        raise Fail("drive", str(exc)) from None
+
+
 OPS = {
+    "drive": op_drive,
     "status": op_status,
     "list": op_list,
     "adopt": op_adopt,
