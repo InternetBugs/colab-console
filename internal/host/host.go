@@ -392,7 +392,15 @@ func (h *HostToolchain) ProbeEnvironment(port int, keyringStatus string, keyring
 	keyFound, keyPath := h.FindSshPublicKey()
 
 	var colabVersion string
-	if colabPath != "" {
+	// Importing the full CLI can exceed the probe timeout on a small VPS.
+	// Use the entry point's own virtual environment when available.
+	if colabPath != "" && colabPython != "" && filepath.Dir(colabPath) == filepath.Dir(colabPython) {
+		args := []string{"-I", "-c", `from importlib.metadata import version; print(version("google-colab-cli"))`}
+		if res, err := h.RunCommand(colabPython, args, RunOptions{Timeout: 5 * time.Second}); err == nil && res.ExitCode == 0 {
+			colabVersion = strings.TrimSpace(res.Stdout)
+		}
+	}
+	if colabPath != "" && colabVersion == "" {
 		if res, err := h.RunCommand(colabPath, []string{"version"}, RunOptions{Timeout: 5 * time.Second}); err == nil && res.ExitCode == 0 {
 			v := strings.TrimSpace(res.Stdout)
 			if len(v) >= 8 && strings.EqualFold(v[:8], "version:") {

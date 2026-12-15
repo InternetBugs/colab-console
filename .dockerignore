@@ -9,6 +9,7 @@
 !web/vite.config.ts
 !web/src/**
 !web/public/**
+web/node_modules
 !go.mod
 !go.sum
 !embed.go
