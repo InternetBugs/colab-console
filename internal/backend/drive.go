@@ -165,10 +165,6 @@ func (b *RealBackend) storeDriveFile(ctx context.Context, s cliSession, file, na
 func (b *RealBackend) DriveHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		if strings.HasPrefix(r.URL.Path, "/api/drive/cloud/") {
-			b.cloudDrive(w, r)
-			return
-		}
 		if r.Method != http.MethodPost {
 			w.Header().Set("Allow", "POST")
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "请使用 POST"})
