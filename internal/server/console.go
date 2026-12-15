@@ -236,7 +236,8 @@ func (a *StudioApp) deployTemplate(ctx context.Context, t catalog.Template, acco
 	forward := a.config().Transport != "task"
 	attempts := 1
 	run, err := a.Backend.StartRun(types.RunStartRequest{
-		PluginID: t.PluginID, Inputs: t.Inputs, SessionName: sessionName, AccountID: accountID,
+		TemplateName: t.Name,
+		PluginID:     t.PluginID, Inputs: t.Inputs, SessionName: sessionName, AccountID: accountID,
 		Provision: &types.ProvisionPatch{Accelerator: &t.GPU, MaxAttempts: &attempts}, AutoForwardLocal: &forward,
 		FallbackDownload: t.FallbackDownload,
 	})

@@ -221,6 +221,7 @@ type RunEndpointInfo struct {
 
 type PluginRun struct {
 	RunID              string            `json:"runId"`
+	TemplateName       string            `json:"templateName,omitempty"`
 	PluginID           string            `json:"pluginId"`
 	PluginName         LocalizedText     `json:"pluginName"`
 	SessionName        string            `json:"sessionName"`
@@ -348,6 +349,7 @@ type HfRepoInspection struct {
 }
 
 type RunStartRequest struct {
+	TemplateName     string          `json:"-"`
 	FallbackDownload bool            `json:"fallbackDownload,omitempty"`
 	PluginID         string          `json:"pluginId"`
 	SessionName      string          `json:"sessionName,omitempty"`

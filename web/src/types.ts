@@ -199,11 +199,12 @@ export interface RunEndpointInfo {
 
 export interface PluginRun {
   runId: string;
+  templateName?: string;
   pluginId: string;
   pluginName: LocalizedText;
   sessionName: string;
   accountId: string;
-  state: "starting" | "running" | "ready" | "failed" | "cancelled";
+  state: "preparing" | "starting" | "running" | "cancelling" | "ready" | "failed" | "cancelled";
   stage: string;
   progress: number | null;
   message: string;

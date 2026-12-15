@@ -14,6 +14,7 @@ import {
   KeyRound,
   Layers3,
   LayoutDashboard,
+  ListChecks,
   Menu,
   MessageCircle,
   Moon,
@@ -24,9 +25,10 @@ import {
   X,
 } from "lucide-react";
 import { api, requestJson, type AppStateSnapshot } from "./api";
-import { modelName, type ConsoleInfo, type Stats, type Template } from "./console";
+import { isDeploying, modelName, type ConsoleInfo, type Stats, type Template } from "./console";
 import OverviewPage from "./pages/OverviewPage";
 import SessionsPage from "./pages/SessionsPage";
+import DeploymentsPage from "./pages/DeploymentsPage";
 import AccountsPage from "./pages/AccountsPage";
 import SettingsPage from "./pages/SettingsPage";
 import { HistoryPage, KeysPage } from "./pages/Management";
@@ -39,6 +41,7 @@ const Updates = lazy(() => import("./pages/Updates"));
 const navigation = [
   ["overview", "概览", LayoutDashboard],
   ["sessions", "运行实例", Activity],
+  ["deployments", "部署任务", ListChecks],
   ["market", "模型市场", Boxes],
   ["templates", "我的模板", PanelsTopLeft],
   ["chat", "对话", MessageCircle],
@@ -121,6 +124,7 @@ export default function App() {
     setDark(!dark);
   }
   const active = state?.accounts.find((a) => a.isActive || a.id === state.activeAccountId);
+  const deploying = state?.runs.filter(isDeploying).length ?? 0;
   const current = state?.runs.find((r) => r.state === "ready");
   const imageMode = current?.pluginId === "comfyui";
   function view() {
@@ -131,6 +135,8 @@ export default function App() {
         return <DeployPage key={route} {...{ state, templates, mode: page, reload, initialId }} />;
       case "sessions":
         return <SessionsPage {...{ state, info }} />;
+      case "deployments":
+        return <DeploymentsPage {...{ state, info }} />;
       case "chat":
         return <PlaygroundPage model={imageMode ? "" : modelName(current)} />;
       case "images":
@@ -171,11 +177,11 @@ export default function App() {
           Colab Console
         </a>
         <nav>
-          {navigation.map(([id, label, Icon], i) => (
+          {navigation.map(([id, label, Icon]) => (
             <div key={id}>
-              {(i === 2 || i === 6 || i === 9) && (
-                <div className="cc-group">{i === 2 ? "模型与应用" : i === 6 ? "资源管理" : "系统"}</div>
-              )}
+              {id === "market" && <div className="cc-group">模型与应用</div>}
+              {id === "drive" && <div className="cc-group">资源管理</div>}
+              {id === "accounts" && <div className="cc-group">系统</div>}
               <a
                 href={`#${id}`}
                 aria-current={page === id ? "page" : undefined}
@@ -184,6 +190,7 @@ export default function App() {
                 <Icon size={18} />
                 {label}
                 {id === "sessions" && !!state?.sessions.length && <small>{state.sessions.length}</small>}
+                {id === "deployments" && deploying > 0 && <small>{deploying}</small>}
               </a>
             </div>
           ))}

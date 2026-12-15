@@ -598,6 +598,37 @@ input[type="checkbox"] {
   height: 7px;
   accent-color: var(--accent);
 }
+.cc-deployment .cc-tag.active {
+  color: var(--accent);
+  background: var(--tint);
+}
+.cc-deployment[data-state="failed"] .cc-tag {
+  color: var(--danger);
+}
+.cc-deployment-meta {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: 14px;
+  margin-top: 5px;
+}
+.cc-deployment progress[value] {
+  display: block;
+  appearance: none;
+  margin-top: 10px;
+  border: 0;
+  border-radius: 4px;
+  overflow: hidden;
+  background: var(--line);
+}
+.cc-deployment progress::-webkit-progress-bar {
+  background: var(--line);
+}
+.cc-deployment progress::-webkit-progress-value {
+  background: var(--accent);
+}
+.cc-deployment progress::-moz-progress-bar {
+  background: var(--accent);
+}
 .cc-table {
   width: 100%;
   overflow: auto;

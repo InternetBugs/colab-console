@@ -157,10 +157,11 @@ function Catalog({ state, templates, mode, reload, initialId }: Props) {
     const target = sessionName ? `将复用实例「${sessionName}」` : "系统会自动复用合适的实例，找不到时会新建实例";
     if (!window.confirm(`${target}。复用时将停止原服务并切换到「${template.name}」，正在处理的请求可能中断。确认部署吗？`)) return;
     return action("deploy", async () => {
+      const origin = location.hash;
       await request("deploy", "POST", { template, accountId, sessionName });
       setDraft(undefined);
-      location.hash = "#sessions";
-      return `已提交「${template.name}」的部署任务。`;
+      if (location.hash === origin) location.hash = "#deployments";
+      return "";
     });
   }
 

@@ -1,7 +1,8 @@
 import { useState } from "react";
 import { ArrowRight, ArrowUpRight, Box, Cpu, Image, Plus, Power, Sparkles } from "lucide-react";
 import { api, type AppStateSnapshot, type SessionInfo } from "../api";
-import { localDate, modelName, runLabel, type ConsoleInfo, type Stats, type Template } from "../console";
+import { deploymentName, isDeploying, localDate, runLabel, type ConsoleInfo, type Stats, type Template } from "../console";
+import { CancelRunButton } from "./DeploymentsPage";
 
 export function StopButton({ session }: { session: SessionInfo }) {
   const [busy, setBusy] = useState(false);
@@ -47,9 +48,11 @@ export default function OverviewPage({
   const account = state.accounts.find((a) => a.id === state.activeAccountId || a.isActive);
   const usage = account?.usage;
   const today = stats.daily.find((d) => d.day === localDate());
-  const run = state.runs.find((r) => ["ready", "starting", "running"].includes(r.state));
-  const session =
-    state.sessions.find((s) => s.name === run?.sessionName) || state.sessions.find((s) => s.managedByApp);
+  const deploying = state.runs.find(isDeploying);
+  const run = deploying ?? state.runs.find((r) => r.state === "ready");
+  const session = run
+    ? state.sessions.find((s) => s.accountId === run.accountId && s.name === run.sessionName)
+    : state.sessions.find((s) => s.managedByApp);
   const image = run?.pluginId === "comfyui";
   const pinned = templates.filter((t) => t.favorite);
   const recommended = [...templates].sort((a, b) => rank(a) - rank(b));
@@ -110,7 +113,7 @@ export default function OverviewPage({
             <div>
               <h3>
                 {run
-                  ? modelName(run)
+                  ? deploymentName(run)
                   : session
                     ? session.name
                     : account
@@ -118,11 +121,13 @@ export default function OverviewPage({
                       : "连接你的 Google 账号"}
               </h3>
               <p className="cc-muted">
-                {session
-                  ? `${session.gpuName || session.accelerator} · ${session.name}`
-                  : account
-                    ? "部署时申请 GPU，闲置后自动释放。"
-                    : "授权后可查看 Colab 余额并申请 GPU。"}
+                {deploying
+                  ? deploying.message
+                  : session
+                    ? `${session.gpuName || session.accelerator} · ${session.name}`
+                    : account
+                      ? "部署时申请 GPU，闲置后自动释放。"
+                      : "授权后可查看 Colab 余额并申请 GPU。"}
               </p>
             </div>
           </div>
@@ -145,7 +150,7 @@ export default function OverviewPage({
                 <ArrowRight />
               </a>
             ) : run ? (
-              <a className="cc-btn primary" href="#sessions">
+              <a className="cc-btn primary" href="#deployments">
                 部署进度 <ArrowRight />
               </a>
             ) : account ? (
@@ -158,7 +163,9 @@ export default function OverviewPage({
                 连接账号 <ArrowRight />
               </a>
             )}
-            {session ? (
+            {deploying ? (
+              <CancelRunButton key={deploying.runId} run={deploying} />
+            ) : session ? (
               <StopButton session={session} />
             ) : (
               <a className="cc-btn" href={account ? "#templates" : "#market"}>

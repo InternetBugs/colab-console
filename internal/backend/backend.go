@@ -2262,16 +2262,17 @@ func (b *RealBackend) StartRun(req types.RunStartRequest) (types.PluginRun, erro
 	runID := "run-" + randHex(4)
 	nowISO := time.Now().UTC().Format(time.RFC3339Nano)
 	runObj := &types.PluginRun{
-		RunID:       runID,
-		PluginID:    manifest.ID,
-		PluginName:  manifest.Name,
-		SessionName: req.SessionName,
-		AccountID:   spec.AccountID,
-		State:       "preparing",
-		Message:     "正在检查可用实例",
-		Inputs:      nonSecretInputs,
-		StartedAt:   nowISO,
-		UpdatedAt:   nowISO,
+		RunID:        runID,
+		TemplateName: req.TemplateName,
+		PluginID:     manifest.ID,
+		PluginName:   manifest.Name,
+		SessionName:  req.SessionName,
+		AccountID:    spec.AccountID,
+		State:        "preparing",
+		Message:      "正在检查可用实例",
+		Inputs:       nonSecretInputs,
+		StartedAt:    nowISO,
+		UpdatedAt:    nowISO,
 	}
 	b.mu.Lock()
 	b.runs[runID] = runObj
@@ -2365,6 +2366,7 @@ func (b *RealBackend) StartRun(req types.RunStartRequest) (types.PluginRun, erro
 
 	meta := map[string]any{
 		"runId":              runID,
+		"templateName":       req.TemplateName,
 		"pluginId":           manifest.ID,
 		"pluginName":         manifest.Name,
 		"sessionName":        sessionName,
@@ -2826,6 +2828,7 @@ print(%q + json.dumps(res))
 			Runs      []struct {
 				Meta struct {
 					RunID              string                  `json:"runId"`
+					TemplateName       string                  `json:"templateName"`
 					PluginID           string                  `json:"pluginId"`
 					PluginName         types.LocalizedText     `json:"pluginName"`
 					Inputs             map[string]any          `json:"inputs"`
@@ -2990,6 +2993,7 @@ print(%q + json.dumps(res))
 				}
 				restored = &types.PluginRun{
 					RunID:              runID,
+					TemplateName:       r.Meta.TemplateName,
 					PluginID:           r.Meta.PluginID,
 					PluginName:         pName,
 					SessionName:        sess.Name,

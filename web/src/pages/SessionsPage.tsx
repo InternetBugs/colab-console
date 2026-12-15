@@ -1,7 +1,8 @@
 import { useState } from "react";
-import { ExternalLink, Radio, RotateCw, Square } from "lucide-react";
-import { api, pickText, type AppStateSnapshot } from "../api";
-import { modelName, runLabel, type ConsoleInfo } from "../console";
+import { Radio, RotateCw } from "lucide-react";
+import { api, type AppStateSnapshot } from "../api";
+import { deploymentLists, type ConsoleInfo } from "../console";
+import { DeploymentCard } from "./DeploymentsPage";
 import { StopButton } from "./OverviewPage";
 
 export default function SessionsPage({ state, info }: { state: AppStateSnapshot; info: ConsoleInfo }) {
@@ -18,9 +19,10 @@ export default function SessionsPage({ state, info }: { state: AppStateSnapshot;
       setBusy(false);
     }
   }
-  const runs = [...state.runs].sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+  const { active, recent } = deploymentLists(state.runs);
   return (
     <div className="cc-stack">
+      {active.map((run) => <DeploymentCard key={run.runId} {...{ run, state, info }} />)}
       <div className="cc-row">
         <h2>Colab 实例 · {state.sessions.length}</h2>
         <button className="cc-btn" disabled={busy} onClick={() => act(() => api.reattachSessions())}>
@@ -33,7 +35,7 @@ export default function SessionsPage({ state, info }: { state: AppStateSnapshot;
           {error}
         </p>
       )}
-      {state.sessions.length === 0 && (
+      {state.sessions.length === 0 && !active.length && (
         <div className="cc-panel cc-empty">
           <Radio />
           <h2>当前没有运行实例</h2>
@@ -74,63 +76,10 @@ export default function SessionsPage({ state, info }: { state: AppStateSnapshot;
           </div>
         </section>
       ))}
-      {runs.slice(0, 10).map((run) => {
-        const image = run.pluginId === "comfyui";
-        const stage = state.plugins
-          .find((p) => p.id === run.pluginId)
-          ?.stages?.find((s) => s.id === run.stage);
-        return (
-          <section className="cc-panel cc-stack" key={run.runId}>
-            <div className="cc-row">
-              <h2>{modelName(run)}</h2>
-              <span className="cc-tag">{runLabel[run.state] || run.state}</span>
-            </div>
-            <p className="cc-muted">
-              {run.sessionName} · {pickText(stage?.label, "zh-CN") || run.stage}　{run.message}
-            </p>
-            {run.progress != null && (
-              <progress className="cc-progress" value={run.progress} max={run.progress > 1 ? 100 : 1} />
-            )}
-            <div className="cc-actions">
-              {run.state === "ready" && (
-                <>
-                  <a href={image ? "#images" : "#chat"} className="cc-btn primary">
-                    {image ? "图片工作台" : "开始对话"}
-                  </a>
-                  {image && (
-                    <a href={info.comfyUrl} target="_blank" rel="noreferrer" className="cc-btn">
-                      ComfyUI <ExternalLink />
-                    </a>
-                  )}
-                </>
-              )}
-              {["running", "ready", "starting"].includes(run.state) && (
-                <button
-                  className="cc-btn"
-                  disabled={busy}
-                  onClick={() => {
-                    if (
-                      confirm(
-                        run.state === "ready"
-                          ? "停止模型进程？需要结束计费时，请选择释放实例。"
-                          : "取消本次部署？新申请的实例会被释放。",
-                      )
-                    )
-                      void act(() => api.cancelRun(run.runId));
-                  }}
-                >
-                  <Square />
-                  {run.state === "ready" ? "停止模型" : "取消部署"}
-                </button>
-              )}
-            </div>
-            <details open={run.state === "running" || run.state === "failed"}>
-              <summary>部署日志</summary>
-              <pre className="cc-log">{run.logs.join("\n") || "暂无日志"}</pre>
-            </details>
-          </section>
-        );
-      })}
+      {recent.map((run) => (
+        <DeploymentCard key={run.runId} {...{ run, state, info }} />
+      ))}
+      <a className="cc-link" href="#deployments">查看部署任务与日志</a>
     </div>
   );
 }

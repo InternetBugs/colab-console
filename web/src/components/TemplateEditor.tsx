@@ -1,7 +1,8 @@
 import { FolderPlus, Rocket, Save, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { api, pickText, type Accelerator, type AppStateSnapshot, type PluginManifest } from "../api";
-import type { Template } from "../console";
+import { deploymentName, isDeploying, type Template } from "../console";
+import { CancelRunButton } from "../pages/DeploymentsPage";
 import { GgufFit } from "./GgufFit";
 import { Notice, errorText, uniqueId } from "./WorkbenchNotice";
 
@@ -134,6 +135,7 @@ export function TemplateEditor({ template, state, busy, error, close, save, depl
   const account = state.accounts.find(a => a.id === (accountId || state.activeAccountId));
   const sessions = state.sessions.filter(s => !s.isOrphan && (!accountId || s.accountId === accountId));
   const session = sessions.find(s => s.name === sessionName);
+  const deploying = state.runs.find(isDeploying);
   const locked = !!busy || importing;
   const showWorkflow = plugin?.id === "comfyui" || !!draft.workflow || !!draft.editWorkflow;
   const handled = new Set([source?.id, "alias", "revision", "drive_cache", "drive_source", "model_url"]);
@@ -190,7 +192,7 @@ export function TemplateEditor({ template, state, busy, error, close, save, depl
   }
 
   function submit(isDeploy: boolean) {
-    if (locked || !plugin) return;
+    if (locked || !plugin || (isDeploy && deploying)) return;
     try {
       if (!draft.name.trim()) throw new Error("请填写模板名称。");
       const values = { ...inputs };
@@ -329,11 +331,18 @@ export function TemplateEditor({ template, state, busy, error, close, save, depl
         </div>
         <footer className="wb-stack">
           {(validation || error) && <Notice error message={validation || error} />}
+          {deploying && (
+            <div className="wb-wrap">
+              <p className="cc-grow" role="status">{deploymentName(deploying)} · {deploying.message}</p>
+              <a href="#deployments">查看任务</a>
+              <CancelRunButton key={deploying.runId} run={deploying} />
+            </div>
+          )}
           <div className="wb-wrap">
             <button type="submit" value="save" className="wb-push" disabled={locked || !plugin}><Save size={15} />
               {busy === "save" ? "保存中…" : template.builtin ? "另存为新模板" : "保存模板"}
             </button>
-            <button type="submit" value="deploy" className="wb-primary" disabled={locked || !plugin}><Rocket size={15} />
+            <button type="submit" value="deploy" className="wb-primary" disabled={locked || !plugin || !!deploying}><Rocket size={15} />
               {busy === "deploy" ? "提交中…" : "开始部署"}
             </button>
           </div>

@@ -279,7 +279,11 @@ func TestCancelDeploymentDuringAllocation(t *testing.T) {
 	f.allocating = make(chan struct{})
 	f.resume = make(chan struct{})
 	b := simulator(t, t.TempDir(), f)
-	req := types.RunStartRequest{PluginID: "llama-cpp", Inputs: map[string]any{"repo": "test/model", "api_key": "private-key"}}
+	req := types.RunStartRequest{
+		PluginID:     "llama-cpp",
+		TemplateName: "Test Model",
+		Inputs:       map[string]any{"repo": "test/model", "api_key": "private-key"},
+	}
 	done := make(chan error, 1)
 	go func() {
 		_, err := b.StartRun(req)
@@ -293,7 +297,8 @@ func TestCancelDeploymentDuringAllocation(t *testing.T) {
 		t.Fatal("allocation timed out")
 	}
 	runs := b.GetStateSnapshot().Runs
-	if len(runs) != 1 || runs[0].State != "preparing" || runs[0].Inputs["repo"] != "test/model" || runs[0].Inputs["api_key"] != nil {
+	if len(runs) != 1 || runs[0].State != "preparing" || runs[0].TemplateName != req.TemplateName ||
+		runs[0].Inputs["repo"] != "test/model" || runs[0].Inputs["api_key"] != nil {
 		close(f.resume)
 		t.Fatal("expected a visible deployment with only public inputs")
 	}

@@ -183,10 +183,12 @@ export const api = {
       method: "POST",
       body: JSON.stringify(req),
     }),
-  cancelRun: (runId: string) =>
-    requestJson<AppStateSnapshot>(`/api/runs/${encodeURIComponent(runId)}/cancel`, {
+  cancelRun: (runId: string, deploymentOnly = false) => {
+    const path = `/api/runs/${encodeURIComponent(runId)}/cancel`;
+    return requestJson<AppStateSnapshot>(deploymentOnly ? `${path}?deploymentOnly=true` : path, {
       method: "POST",
-    }),
+    });
+  },
   updateSettings: (patch: Partial<AppSettings>) =>
     requestJson<AppSettings>("/api/settings", {
       method: "PATCH",
