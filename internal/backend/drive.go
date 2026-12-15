@@ -15,7 +15,7 @@ import (
 
 const driveRoot = "/content/drive/MyDrive/ColabStudio/"
 
-var driveRequired = errors.New("请在「Drive 缓存」选择当前会话，用同一个 Google 账号授权，点击「已授权，继续」后重试")
+var driveRequired = errors.New("请在「Drive 缓存 → 实例挂载」选择当前会话，用同一个 Google 账号授权，点击「已授权，继续」后重试")
 
 func driveInputs(inputs map[string]any) (bool, error) {
 	source, _ := inputs["drive_source"].(string)

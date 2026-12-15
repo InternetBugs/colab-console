@@ -145,7 +145,7 @@ export default function App() {
           </>
         );
       case "drive":
-        return <DrivePage state={state} />;
+        return <DrivePage key={route} state={state} mount={initialId === "mount"} />;
       case "keys":
         return <KeysPage info={info} />;
       case "history":
