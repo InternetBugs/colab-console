@@ -17,6 +17,14 @@ const (
 	AcceleratorV6E1 Accelerator = "V6E1"
 )
 
+func (a Accelerator) Valid() bool {
+	switch a {
+	case AcceleratorNone, AcceleratorT4, AcceleratorL4, AcceleratorG4, AcceleratorA100, AcceleratorH100, AcceleratorV5E1, AcceleratorV6E1:
+		return true
+	}
+	return false
+}
+
 type MachineShape string
 
 const (

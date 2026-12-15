@@ -18,6 +18,7 @@ import (
 	"github.com/echohuhu/colab-studio/internal/console"
 	"github.com/echohuhu/colab-studio/internal/host"
 	"github.com/echohuhu/colab-studio/internal/plugins"
+	"github.com/echohuhu/colab-studio/internal/types"
 )
 
 func testApp(t *testing.T) *StudioApp {
@@ -64,6 +65,92 @@ func TestConsoleBoundaries(t *testing.T) {
 	t.Setenv("CC_ACCESS_TEAM", "test")
 	if _, err := accessFromEnv(); err == nil {
 		t.Fatal("accepted partial Access configuration")
+	}
+}
+
+func TestPanelKeyBoundaries(t *testing.T) {
+	app := testApp(t)
+	keys := map[string]string{}
+	for _, scope := range []string{"all", "chat", "images", "console:read", "console:manage"} {
+		key, err := app.db.Issue(console.Key{Label: "test", Scope: scope})
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys[scope] = key
+	}
+	request := func(scope, method, path, body string, want int) string {
+		t.Helper()
+		r := httptest.NewRequest(method, path, strings.NewReader(body))
+		if raw := keys[scope]; raw != "" {
+			r.Header.Set("Authorization", "Bearer "+raw)
+		}
+		w := httptest.NewRecorder()
+		app.API.ServeHTTP(w, r)
+		if w.Code != want || w.Header().Get("Cache-Control") != "no-store" {
+			t.Errorf("%s %s %s: got %d, want %d with no-store", scope, method, path, w.Code, want)
+		}
+		return w.Body.String()
+	}
+	const base = "/v1/console/"
+	for _, scope := range []string{"", "all", "chat", "images"} {
+		request(scope, "GET", base+"state", "", 401)
+		request(scope, "POST", base+"deploy", `{}`, 401)
+	}
+	for _, scope := range []string{"console:read", "console:manage"} {
+		for _, path := range []string{"state", "accounts", "sessions", "templates", "stats"} {
+			result := request(scope, "GET", base+path, "", 200)
+			if !json.Valid([]byte(result)) || strings.Contains(result, `"pendingAdd"`) || strings.Contains(result, `"inputs"`) {
+				t.Fatalf("unexpected panel response for %s", path)
+			}
+		}
+		request(scope, "GET", "/v1/models", "", 401)
+		request(scope, "POST", "/v1/chat/completions", `{}`, 401)
+		request(scope, "GET", "/v1/images/jobs", "", 401)
+		request(scope, "GET", base+"runs/unknown", "", 404)
+		request(scope, "GET", base+"keys", "", 404)
+	}
+	for _, path := range []string{"sessions", "sessions/stop", "deploy", "runs/unknown/cancel", "sync"} {
+		request("console:read", "POST", base+path, `{}`, 401)
+	}
+	for _, path := range []string{"keys", "accounts/begin-add", "sessions/test/exec", "secrets/hf_token", "updates"} {
+		request("console:manage", "POST", base+path, `{}`, 404)
+	}
+	request("console:manage", "POST", base+"sessions", `{"accelerator":"unknown"}`, 400)
+	request("console:manage", "POST", base+"sessions/stop", `{}`, 400)
+	request("console:manage", "POST", base+"sessions/demo/cancel-provision", "", 200)
+	request("console:manage", "POST", base+"deploy", `{"templateId":"unknown"}`, 400)
+	request("console:manage", "POST", base+"deploy", `{"templateId":"bad"}{}`, 400)
+	result := request("console:manage", "POST", base+"deploy", `{"templateId":"x","session_name":"demo"}`, 400)
+	if !strings.Contains(result, "session_name") {
+		t.Fatal("unknown option was ignored")
+	}
+	entries, err := catalog.List(app.db)
+	if err != nil || len(entries) == 0 {
+		t.Fatalf("catalog: %v", err)
+	}
+	payload, _ := json.Marshal(map[string]string{"templateId": entries[0].ID})
+	if result := request("console:manage", "POST", base+"deploy", string(payload), 400); !strings.Contains(result, "账号") {
+		t.Fatal("saved template did not reach the deployment account check")
+	}
+	if err := app.db.Revoke(keys["console:manage"][:13]); err != nil {
+		t.Fatal(err)
+	}
+	request("console:manage", "GET", base+"state", "", 401)
+}
+
+func TestPanelSnapshotPrivacy(t *testing.T) {
+	snap := types.AppStateSnapshot{
+		Settings:   types.AppSettings{ProxyURL: "private-proxy"},
+		PendingAdd: &types.PendingAccountAdd{AuthURL: "private-link"},
+		Runs: []types.PluginRun{{
+			RunID: "run-test", State: "ready", Logs: []string{"private-log"},
+			Inputs:  map[string]any{"alias": "demo", "model_url": "private-url"},
+			Outputs: map[string]any{"result": "private-output"},
+		}},
+	}
+	data, err := json.Marshal(panelState(snap))
+	if err != nil || bytes.Contains(data, []byte("private-")) || !bytes.Contains(data, []byte(`"model":"demo"`)) {
+		t.Fatal("panel snapshot leaked private details or lost the active model")
 	}
 }
 

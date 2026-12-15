@@ -45,9 +45,7 @@ func (t Template) Validate() error {
 	if !console.ValidID(t.ID) || strings.TrimSpace(t.Alias) == "" || strings.TrimSpace(t.Name) == "" || t.PluginID == "" || t.Inputs == nil {
 		return errors.New("模板需要有效的 ID、名称、模型别名、插件和参数")
 	}
-	switch t.GPU {
-	case "T4", "L4", "G4", "A100", "H100", "NONE", "V5E1", "V6E1":
-	default:
+	if !t.GPU.Valid() {
 		return errors.New("请选择支持的计算设备")
 	}
 	for k, v := range t.Inputs {

@@ -93,7 +93,7 @@ func Open(opts Options) (*StudioApp, error) {
 	root.Handle("/mcp", mcp)
 	root.Handle("/mcp/", mcp)
 	app.Handler = root
-	app.API = http.HandlerFunc(app.authorized)
+	app.API = app.gateway()
 	app.Comfy = accessPolicy.wrap(http.HandlerFunc(app.comfy), true)
 	events, unsubscribe := b.Subscribe()
 	app.workers.Add(1)

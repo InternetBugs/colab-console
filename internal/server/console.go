@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -62,9 +63,8 @@ func (a *StudioApp) templateSecrets(t catalog.Template) (map[string]any, error) 
 	return nil, fmt.Errorf("未找到插件 %q", t.PluginID)
 }
 
-func (a *StudioApp) mountConsole(mux *http.ServeMux, opts Options, access bool, port int) {
-	db := a.db
-	handle := func(path string, fn func(*http.Request) (any, error)) {
+func jsonRoutes(mux *http.ServeMux) func(string, func(*http.Request) (any, error)) {
+	return func(path string, fn func(*http.Request) (any, error)) {
 		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
 			out, err := fn(r)
 			if err != nil {
@@ -77,6 +77,11 @@ func (a *StudioApp) mountConsole(mux *http.ServeMux, opts Options, access bool, 
 			jsonResponse(w, 200, out)
 		})
 	}
+}
+
+func (a *StudioApp) mountConsole(mux *http.ServeMux, opts Options, access bool, port int) {
+	db := a.db
+	handle := jsonRoutes(mux)
 	endpoint := func(name string, n int) string {
 		if v := strings.TrimRight(os.Getenv(name), "/"); v != "" {
 			return v
@@ -193,20 +198,23 @@ func (a *StudioApp) deploy(r *http.Request) (any, error) {
 	if err := readJSONBody(r, &body, false); err != nil {
 		return nil, err
 	}
-	t := body.Template
+	return a.deployTemplate(r.Context(), body.Template, body.AccountID, body.SessionName)
+}
+
+func (a *StudioApp) deployTemplate(ctx context.Context, t catalog.Template, accountID, sessionName string) (types.PluginRun, error) {
 	secrets, err := a.templateSecrets(t)
 	if err != nil {
-		return nil, err
+		return types.PluginRun{}, err
 	}
 	if (t.PluginID == "llama-cpp" || t.PluginID == "vllm") && secrets["api_key"] != nil {
-		return nil, errors.New("请在「API 密钥」页为网关创建密钥")
+		return types.PluginRun{}, errors.New("请在「API 密钥」页为网关创建密钥")
 	}
 	if err := t.Validate(); err != nil {
-		return nil, err
+		return types.PluginRun{}, err
 	}
 	if t.Gated {
-		if err := t.CheckAccess(r.Context(), a.Backend.GetOptionalSecret("hf_token")); err != nil {
-			return nil, err
+		if err := t.CheckAccess(ctx, a.Backend.GetOptionalSecret("hf_token")); err != nil {
+			return types.PluginRun{}, err
 		}
 	}
 	if t.Repo != "" {
@@ -228,17 +236,17 @@ func (a *StudioApp) deploy(r *http.Request) (any, error) {
 	forward := a.config().Transport != "task"
 	attempts := 1
 	run, err := a.Backend.StartRun(types.RunStartRequest{
-		PluginID: t.PluginID, Inputs: t.Inputs, SessionName: body.SessionName, AccountID: body.AccountID,
+		PluginID: t.PluginID, Inputs: t.Inputs, SessionName: sessionName, AccountID: accountID,
 		Provision: &types.ProvisionPatch{Accelerator: &t.GPU, MaxAttempts: &attempts}, AutoForwardLocal: &forward,
 		FallbackDownload: t.FallbackDownload,
 	})
 	if err != nil {
-		return nil, err
+		return types.PluginRun{}, err
 	}
 	t.Inputs = run.Inputs
 	if err := a.db.Put("run", run.RunID, t); err != nil {
 		_, cancelErr := a.Backend.CancelRun(run.RunID)
-		return nil, errors.Join(err, cancelErr)
+		return types.PluginRun{}, errors.Join(err, cancelErr)
 	}
 	return run, nil
 }

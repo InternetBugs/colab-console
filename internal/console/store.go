@@ -134,8 +134,13 @@ type Key struct {
 
 func (s *Store) Issue(k Key) (string, error) {
 	k.Label = strings.TrimSpace(k.Label)
-	if k.Label == "" || len(k.Label) > 120 || (k.Scope != "all" && k.Scope != "chat" && k.Scope != "images") {
-		return "", errors.New("请输入密钥名称并选择用途")
+	if k.Label == "" || len(k.Label) > 120 {
+		return "", errors.New("请输入有效的密钥名称")
+	}
+	switch k.Scope {
+	case "all", "chat", "images", "console:read", "console:manage":
+	default:
+		return "", errors.New("请选择有效的密钥权限")
 	}
 	now := time.Now().Unix()
 	if k.Expires != 0 && k.Expires <= now {
@@ -159,9 +164,14 @@ func (s *Store) Authorize(raw, scope string) (string, error) {
 	hash := sha256.Sum256([]byte(raw))
 	now := time.Now().Unix()
 	var id string
-	err := s.db.QueryRow(`UPDATE api_keys SET requests=requests+1, last_used=?
-		WHERE digest=? AND (expires=0 OR expires>?) AND (scope='all' OR scope=? OR ?='models')
-		RETURNING id`, now, hash[:], now, scope, scope).Scan(&id)
+	// "all" has always meant all inference endpoints. Keep both key families
+	// separate, including for keys issued before the console API existed.
+	err := s.db.QueryRow(`UPDATE api_keys SET requests=requests+1, last_used=?1
+		WHERE digest=?2 AND (expires=0 OR expires>?1) AND (
+		  (scope IN ('all', 'chat', 'images') AND ?3='models') OR
+		  (scope IN ('all', ?3) AND ?3 IN ('chat', 'images')) OR
+		  (scope IN ('console:manage', ?3) AND ?3 IN ('console:read', 'console:manage'))
+		) RETURNING id`, now, hash[:], scope).Scan(&id)
 	return id, err
 }
 

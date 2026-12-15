@@ -28,24 +28,35 @@ func apiError(w http.ResponseWriter, status int, msg string) {
 	jsonResponse(w, status, map[string]any{"error": map[string]string{"message": msg, "type": kind}})
 }
 
-func (a *StudioApp) authorized(w http.ResponseWriter, r *http.Request) {
-	scope := "chat"
-	switch {
-	case r.URL.Path == "/v1/models":
-		scope = "models"
-	case strings.HasPrefix(r.URL.Path, "/v1/images/"):
-		scope = "images"
-	}
-	scheme, token, _ := strings.Cut(r.Header.Get("Authorization"), " ")
-	if !strings.EqualFold(scheme, "Bearer") || !strings.HasPrefix(token, "cc-") {
-		apiError(w, 401, "请提供 Bearer API Key")
-		return
-	}
-	if _, err := a.db.Authorize(token, scope); err != nil {
-		apiError(w, 401, "密钥无效、过期或权限不足")
-		return
-	}
-	a.inference(w, r)
+func (a *StudioApp) gateway() http.Handler {
+	panel := a.panelAPI()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		scheme, token, _ := strings.Cut(r.Header.Get("Authorization"), " ")
+		if !strings.EqualFold(scheme, "Bearer") || !strings.HasPrefix(token, "cc-") {
+			apiError(w, 401, "请提供 Bearer API Key")
+			return
+		}
+		scope := "chat"
+		var target http.Handler = http.HandlerFunc(a.inference)
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/v1/console/"):
+			target = panel
+			scope = "console:manage"
+			if r.Method == http.MethodGet || r.Method == http.MethodHead {
+				scope = "console:read"
+			}
+		case r.URL.Path == "/v1/models":
+			scope = "models"
+		case strings.HasPrefix(r.URL.Path, "/v1/images/"):
+			scope = "images"
+		}
+		if _, err := a.db.Authorize(token, scope); err != nil {
+			apiError(w, 401, "密钥无效、过期或权限不足")
+			return
+		}
+		target.ServeHTTP(w, r)
+	})
 }
 
 func modelName(run types.PluginRun) string {
