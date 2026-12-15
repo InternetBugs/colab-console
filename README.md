@@ -1,6 +1,6 @@
 # Colab Console
 
-个人使用的中文 Colab 控制台。服务器运行 Go 网关、内嵌网页和 Google Colab CLI，模型在你手动选择的 Colab 实例里运行。可以在网页里切换账号、查看 CU 余额、启动模型、对话、生成图片和释放实例。
+个人使用的中文 Colab 控制台。服务器运行 Go 网关、内嵌网页和 Google Colab CLI，模型在 Colab 实例里运行。可以通过网页或面板 API 切换账号、查看 CU 余额、启动模型和释放实例，通过工作台或推理 API 对话和生成图片。
 
 ## 首次使用
 
@@ -23,12 +23,56 @@
 | 入口 | 默认监听地址 | 验证方式 |
 | --- | --- | --- |
 | 管理网页 | `127.0.0.1:4780` | 管理应用的 Access JWT 和指定邮箱 |
-| 模型 API | `127.0.0.1:4781` | 控制台签发的 Bearer 密钥 |
+| 面板 API 和模型 API | `127.0.0.1:4781` | 按用途签发的 Bearer 密钥 |
 | ComfyUI | `127.0.0.1:4782` | 独立应用的 Access JWT 和指定邮箱 |
 
 直接在本机使用时可留空全部 Access 变量。此时管理网页和 ComfyUI 仅接受直接的回环访问。MCP 默认关闭。远程使用时请配置 HTTPS 反代，保留原始 Host 和 WebSocket 升级头。请遵守 [Colab 使用限制](https://research.google.com/colaboratory/faq.html)，仅供本人交互计算。
 
-网页对话与图片工作台可直接使用。需要在其他客户端调用时，在「API 密钥」页创建对应权限的密钥，将其保存到本地环境变量 `CC_KEY`。把 `CC_API` 设为模型 API 的源地址。
+## 面板 API
+
+在网页的「API 密钥」页选择「面板只读」或「面板管理」，生成密钥并保存到环境变量 `CC_PANEL_KEY`。复制页面显示的面板 API 地址作为 `CC_PANEL`，地址已包含 `/v1/console`。脚本只需发送 `Authorization: Bearer` 请求头。Google 账号首次授权、密钥签发和撤销在网页中完成。
+
+```bash
+export CC_PANEL=http://127.0.0.1:4781/v1/console
+curl -sS -H "Authorization: Bearer $CC_PANEL_KEY" "$CC_PANEL/state"
+```
+
+两种面板密钥都支持以下查询。`/state` 返回最近一次同步的结果，余额在 `accounts[].usage.balance` 中，尚未获取用量的账号可能缺少 `usage`。
+
+| 请求 | 返回内容 |
+| --- | --- |
+| `GET /state` | 当前账号、实例、部署任务、提醒、预算和最近同步时间 |
+| `GET /accounts` | 账号列表、可用设备和 CU 用量 |
+| `GET /sessions` | 实例列表，含 `name`、`accountId`、`endpoint` 和显存 |
+| `GET /templates` | 内置和自定义模板列表，含 `id`、`alias`、`gpu` 和 `gated` |
+| `GET /runs/{id}` | 根据 `runId` 查询任务的 `state`、`stage` 和 `progress` |
+| `GET /stats` | 历史用量、部署记录和通知 |
+
+以下操作需要「面板管理」密钥。申请实例和部署模型可能消耗 CU。部署时会尝试复用兼容实例，指定 `sessionName` 可以限定使用某个现有实例。请求超时后先检查 `/state`，避免重复提交。模型的 `state` 变为 `ready` 后即可使用推理密钥调用。
+
+```bash
+curl -sS -X POST -H "Authorization: Bearer $CC_PANEL_KEY" "$CC_PANEL/sync"
+curl -sS -H "Authorization: Bearer $CC_PANEL_KEY" "$CC_PANEL/templates"
+curl -sS -H "Authorization: Bearer $CC_PANEL_KEY" -H 'Content-Type: application/json' \
+  -d '{"templateId":"gemma-4-12b-it-qat-q4-0"}' "$CC_PANEL/deploy"
+```
+
+| 请求 | JSON 请求体或作用 |
+| --- | --- |
+| `POST /sync` | 刷新账号、余额和实例，返回新状态 |
+| `POST /accounts/{id}/use` | 切换到已授权的账号 |
+| `POST /deploy` | `{"templateId":"模板 ID"}`，可指定 `accountId` 和 `sessionName`，返回 `runId` 等任务信息 |
+| `POST /runs/{id}/cancel` | 取消部署或停止模型。停止就绪模型后可继续复用实例 |
+| `POST /sessions` | `{"accelerator":"T4","name":"demo"}`，可指定 `accountId`、`highMem`、`minVramMib`、`maxAttempts`、`autoStopMinutes` 和 `idleStopMinutes` |
+| `POST /sessions/{name}/cancel-provision` | 取消正在进行的实例申请 |
+| `POST /sessions/reattach` | `{"sessionName":"demo"}` 重连指定实例，`{}` 重连全部 |
+| `POST /sessions/stop` | `{"sessionName":"demo"}` 释放实例。建议同时传入实例列表中的 `accountId` 和 `endpoint` 以校验目标 |
+
+密钥无效、过期、被撤销或权限不匹配时返回 HTTP 401。面板密钥和推理密钥分别授权，「全部推理」仅覆盖模型接口。
+
+## 模型 API
+
+网页对话与图片工作台可直接使用。需要在其他客户端调用时，在「API 密钥」页创建对应推理权限的密钥，将其保存到本地环境变量 `CC_KEY`。把 `CC_API` 设为模型 API 的源地址。
 
 ```bash
 export CC_API=http://127.0.0.1:4781

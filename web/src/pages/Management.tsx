@@ -3,7 +3,13 @@ import { Copy, KeyRound, Trash2 } from "lucide-react";
 import { requestJson } from "../api";
 import { runLabel, type ConsoleInfo, type Stats } from "../console";
 
-const scopes = { all: "全部推理", chat: "语言模型", images: "图片生成" };
+const scopes = {
+  all: "全部推理",
+  chat: "语言模型",
+  images: "图片生成",
+  "console:read": "面板只读",
+  "console:manage": "面板管理",
+};
 type Key = {
   id: string;
   label: string;
@@ -40,9 +46,11 @@ function CopyValue({ value }: { value: string }) {
 
 export function KeysPage({ info }: { info: ConsoleInfo }) {
   const [keys, setKeys] = useState<Key[]>([]);
+  const [scope, setScope] = useState<Key["scope"]>("all");
   const [issued, setIssued] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const panelUrl = info.apiUrl + "/v1/console";
   const load = () => requestJson<Key[]>("/api/keys").then(setKeys);
   useEffect(() => {
     load().catch((e) => setError(e.message));
@@ -61,11 +69,26 @@ export function KeysPage({ info }: { info: ConsoleInfo }) {
   }
   return (
     <div className="cc-stack">
-      <section className="cc-panel cc-stack">
-        <h2>OpenAI 兼容接口</h2>
-        <CopyValue value={info.apiUrl + "/v1"} />
-        <p className="cc-muted">客户端使用 Bearer 密钥。可通过 GET /v1/models 查询当前就绪模型。</p>
-      </section>
+      <div className="cc-formgrid">
+        <section className="cc-panel cc-stack">
+          <h2>面板 API</h2>
+          <CopyValue value={panelUrl} />
+          <p className="cc-muted">用面板密钥查询余额、查看部署进度或管理实例。</p>
+          <details>
+            <summary>查看状态的调用示例</summary>
+            <p className="cc-muted">先将面板密钥存入环境变量 CC_PANEL_KEY。</p>
+            <p>PowerShell</p>
+            <CopyValue value={`Invoke-RestMethod "${panelUrl}/state" -Headers @{Authorization="Bearer $env:CC_PANEL_KEY"}`} />
+            <p>Shell</p>
+            <CopyValue value={`curl -sS -H "Authorization: Bearer $CC_PANEL_KEY" "${panelUrl}/state"`} />
+          </details>
+        </section>
+        <section className="cc-panel cc-stack">
+          <h2>OpenAI 兼容接口</h2>
+          <CopyValue value={info.apiUrl + "/v1"} />
+          <p className="cc-muted">用推理密钥调用模型。通过 GET /v1/models 查询当前就绪模型。</p>
+        </section>
+      </div>
       <form
         className="cc-panel cc-stack"
         onSubmit={(e) => {
@@ -91,7 +114,12 @@ export function KeysPage({ info }: { info: ConsoleInfo }) {
           </label>
           <label className="cc-field">
             使用权限
-            <select name="scope">
+            <select
+              name="scope"
+              value={scope}
+              disabled={busy || !!issued}
+              onChange={(event) => setScope(event.target.value as Key["scope"])}
+            >
               {Object.entries(scopes).map(([key, value]) => (
                 <option value={key} key={key}>
                   {value}
@@ -104,6 +132,12 @@ export function KeysPage({ info }: { info: ConsoleInfo }) {
             <input type="datetime-local" name="expires" />
           </label>
         </div>
+        {scope === "console:read" && (
+          <p className="cc-muted">可查看账号余额、实例、模板、部署进度和用量统计。</p>
+        )}
+        {scope === "console:manage" && (
+          <p className="cc-warning">可查看面板、切换账号、部署模型、申请和释放实例。申请实例会消耗 CU。</p>
+        )}
         <div className="cc-actions">
           <button className="cc-btn primary" disabled={busy || !!issued}>
             <KeyRound />
@@ -112,7 +146,7 @@ export function KeysPage({ info }: { info: ConsoleInfo }) {
         </div>
         {issued && (
           <div className="cc-stack">
-            <p>完整密钥仅显示这一次，请复制保存。</p>
+            <p>已生成「{scopes[scope]}」密钥。完整密钥仅显示这一次，请复制保存。</p>
             <CopyValue value={issued} />
             <div>
               <button type="button" className="cc-btn" onClick={() => setIssued("")}>
