@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"mime"
 	"net/http"
 	"os"
@@ -17,8 +18,10 @@ const driveRoot = "/content/drive/MyDrive/ColabStudio/"
 var driveRequired = errors.New("请在「Drive 缓存」选择当前会话，用同一个 Google 账号授权，点击「已授权，继续」后重试")
 
 func driveInputs(inputs map[string]any) (bool, error) {
-	if source, _ := inputs["drive_source"].(string); strings.TrimSpace(source) != "" {
-		return true, nil
+	source, _ := inputs["drive_source"].(string)
+	needsDrive := strings.TrimSpace(source) != ""
+	if needsDrive && (inputs["model_url"] != nil || inputs["checkpoint_url"] != nil) {
+		return false, errors.New("请选择 Drive 文件或下载链接中的一种来源")
 	}
 	for _, name := range []string{"models_json", "loras_json"} {
 		raw, _ := inputs[name].(string)
@@ -27,17 +30,21 @@ func driveInputs(inputs map[string]any) (bool, error) {
 		}
 		var files []struct {
 			Source string `json:"drive_source"`
+			URL    string `json:"model_url"`
+			Path   string `json:"path"`
+			Name   string `json:"filename"`
 		}
-		if json.Unmarshal([]byte(raw), &files) != nil {
+		if json.Unmarshal([]byte(raw), &files) != nil || files == nil {
 			return false, errors.New("模型和 LoRA 文件需要 JSON 数组")
 		}
-		for _, file := range files {
-			if file.Source != "" {
-				return true, nil
+		for i, file := range files {
+			if file.Source != "" && file.URL != "" || file.Source == "" && file.URL == "" && file.Path == "" && file.Name == "" {
+				return false, fmt.Errorf("%s 第 %d 项需要指定一种有效的文件来源", name, i+1)
 			}
+			needsDrive = needsDrive || file.Source != ""
 		}
 	}
-	return false, nil
+	return needsDrive, nil
 }
 
 type driveRequest struct {

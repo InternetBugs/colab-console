@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -146,6 +148,46 @@ func simulator(t *testing.T, dir string, f *simulatedColab) *RealBackend {
 func newSimulation() *simulatedColab {
 	return &simulatedColab{assignments: []map[string]string{}, account: "test", balance: 100, rate: 12, config: make(map[string]map[string]string)}
 }
+
+func TestLifecycleTunnelBinding(t *testing.T) {
+	config := filepath.Join(t.TempDir(), "sessions.json")
+	data := `{"a":{"endpoint":"old","extra":123},"b":{"endpoint":"other"}}`
+	if err := os.WriteFile(config, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	session := types.SessionInfo{Name: "a", Endpoint: "old"}
+	single, err := tunnelConfig(config, session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if configuredEndpoint(single, "a") != "old" || configuredEndpoint(single, "b") != "" {
+		t.Fatal("wrong SSH session binding")
+	}
+	session.Endpoint = "replacement"
+	if _, err := tunnelConfig(config, session); err == nil {
+		t.Fatal("accepted stale session")
+	}
+}
+
+func TestLifecycleInvalidInputsBeforeAllocation(t *testing.T) {
+	f := newSimulation()
+	b := simulator(t, t.TempDir(), f)
+	for _, inputs := range []map[string]any{
+		{"models_json": "null"},
+		{"models_json": `[{"drive_source":"model.gguf"}]`, "loras_json": "bad"},
+		{"models_json": `[{}]`},
+		{"requirements_json": `[{"invalid":true}]`},
+		{"custom_nodes_json": `[{"repo":"https://example.org","revision":"main"}]`},
+		{"workflow_json": `[]`},
+		{"drive_source": "model.gguf", "model_url": "https://example.org/file"},
+	} {
+		_, err := b.StartRun(types.RunStartRequest{PluginID: "comfyui", Inputs: inputs})
+		if err == nil || len(f.events) > 0 {
+			t.Fatalf("invalid inputs reached allocation: %v %v", err, f.events)
+		}
+	}
+}
+
 func waitForRun(t *testing.T, b *RealBackend, id, state string) {
 	t.Helper()
 	until := time.Now().Add(3 * time.Second)

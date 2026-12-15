@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -34,7 +35,6 @@ const markerJSON = "__CST_JSON__ "
 var (
 	oauthURLRe  = regexp.MustCompile(`https://accounts\.google\.com/\S+`)
 	tunnel429Re = regexp.MustCompile(`(?i)Already-active SSH session|HTTP 429`)
-	cfURLRe     = regexp.MustCompile(`https://[a-zA-Z0-9-]+\.trycloudflare\.com`)
 	nonSlugRe   = regexp.MustCompile(`[^a-z0-9-]+`)
 )
 
@@ -150,16 +150,16 @@ type RealBackend struct {
 	tunnelMu        sync.Mutex
 	inFlightTunnels map[string]*tunnelFlight
 
-	mu                    sync.RWMutex
-	busy                  map[string]int
-	heartbeat             map[string]bool
-	disposed              bool
-	done                  chan struct{}
-	accounts              []types.AccountSummary
-	activeAccountID       *string
-	sessions              []types.SessionInfo
-	localTunnels          map[string]*tunnelEntry
-	publicTunnels         map[string]types.PublicTunnel
+	mu              sync.RWMutex
+	busy            map[string]int
+	heartbeat       map[string]bool
+	disposed        bool
+	done            chan struct{}
+	accounts        []types.AccountSummary
+	activeAccountID *string
+	sessions        []types.SessionInfo
+	localTunnels    map[string]*tunnelEntry
+
 	runs                  map[string]*types.PluginRun
 	runLogOffsets         map[string]int64
 	runPollCancels        map[string]context.CancelFunc
@@ -196,19 +196,19 @@ func NewRealBackend(opts Options) *RealBackend {
 	plugs, _ := plugins.LoadAllPlugins(bfs, paths.UserPluginsDir(h.DataDir))
 
 	b := &RealBackend{
-		busy:                  make(map[string]int),
-		heartbeat:             make(map[string]bool),
-		done:                  make(chan struct{}),
-		Host:                  h,
-		cli:                   cli.NewClient(h),
-		bundledFS:             bfs,
-		serverPort:            port,
-		subscribers:           make(map[StateListener]struct{}),
-		inFlightTunnels:       make(map[string]*tunnelFlight),
-		accounts:              make([]types.AccountSummary, 0),
-		sessions:              make([]types.SessionInfo, 0),
-		localTunnels:          make(map[string]*tunnelEntry),
-		publicTunnels:         make(map[string]types.PublicTunnel),
+		busy:            make(map[string]int),
+		heartbeat:       make(map[string]bool),
+		done:            make(chan struct{}),
+		Host:            h,
+		cli:             cli.NewClient(h),
+		bundledFS:       bfs,
+		serverPort:      port,
+		subscribers:     make(map[StateListener]struct{}),
+		inFlightTunnels: make(map[string]*tunnelFlight),
+		accounts:        make([]types.AccountSummary, 0),
+		sessions:        make([]types.SessionInfo, 0),
+		localTunnels:    make(map[string]*tunnelEntry),
+
 		runs:                  make(map[string]*types.PluginRun),
 		runLogOffsets:         make(map[string]int64),
 		runPollCancels:        make(map[string]context.CancelFunc),
@@ -293,11 +293,6 @@ func (b *RealBackend) buildSnapshotLocked() types.AppStateSnapshot {
 		e.mu.Unlock()
 	}
 
-	publicTunnels := make([]types.PublicTunnel, 0, len(b.publicTunnels))
-	for _, pt := range b.publicTunnels {
-		publicTunnels = append(publicTunnels, pt)
-	}
-
 	runs := make([]types.PluginRun, 0, len(b.runs))
 	for _, r := range b.runs {
 		rc := *r
@@ -355,7 +350,7 @@ func (b *RealBackend) buildSnapshotLocked() types.AppStateSnapshot {
 		Accounts:        accounts,
 		Sessions:        sessions,
 		LocalTunnels:    localTunnels,
-		PublicTunnels:   publicTunnels,
+		PublicTunnels:   []types.PublicTunnel{},
 		Runs:            runs,
 		Plugins:         plugs,
 		Settings:        b.settings,
@@ -851,12 +846,6 @@ func (b *RealBackend) syncSessionsFromAccounts() map[string]bool {
 		key := runtimeKey(run.AccountID, run.SessionName)
 		if confirmed[run.AccountID] && (replaced[key] || !activeSessionNames[key]) && liveRun(run.State) {
 			b.finishRunLocked(run, "failed", "运行时已离线，请手动重新部署")
-		}
-	}
-	for k, pt := range b.publicTunnels {
-		key := runtimeKey(pt.AccountID, pt.SessionName)
-		if replaced[key] || !activeSessionNames[key] {
-			delete(b.publicTunnels, k)
 		}
 	}
 	var toKill []*tunnelEntry
@@ -1730,12 +1719,7 @@ func (b *RealBackend) OpenLocalTunnel(sessionName string, vmPort int, localPort 
 		return types.LocalTunnel{}, fmt.Errorf("会话 %q 属于账号 %s，请先切换账号再开启本地转发", sessionName, lbl)
 	}
 
-	cfgPath := b.sessionConfigFor(sess.AccountID)
-	if configuredEndpoint(cfgPath, sessionName) != sess.Endpoint || sess.Endpoint == "" {
-		return types.LocalTunnel{}, fmt.Errorf("会话 %q 的实例地址已改变，请刷新后重试", sessionName)
-	}
-
-	key := fmt.Sprintf("%s:%d", sessionName, vmPort)
+	key := fmt.Sprintf("%s:%s:%d", sess.AccountID, sess.Endpoint, vmPort)
 	b.tunnelMu.Lock()
 	if fl, inFlight := b.inFlightTunnels[key]; inFlight {
 		b.tunnelMu.Unlock()
@@ -1753,6 +1737,12 @@ func (b *RealBackend) OpenLocalTunnel(sessionName string, vmPort int, localPort 
 		b.tunnelMu.Unlock()
 	}()
 
+	cfgPath, err := tunnelConfig(b.sessionConfigFor(sess.AccountID), *sess)
+	if err != nil {
+		fl.err = err
+		return types.LocalTunnel{}, err
+	}
+	defer os.Remove(cfgPath)
 	info, err := b.spawnLocalTunnelOnce(sessionName, vmPort, localPort, sess.AccountID, cfgPath)
 	if err == nil && info.Status != "connected" && tunnel429Re.MatchString(info.Error) {
 		b.mu.RLock()
@@ -1785,7 +1775,38 @@ func (b *RealBackend) OpenLocalTunnel(sessionName string, vmPort int, localPort 
 	return info, err
 }
 
+// With -s NAME the CLI can allocate a replacement if the name disappears.
+// In proxy mode without -s it only resolves the sole existing assignment.
+func tunnelConfig(config string, session types.SessionInfo) (string, error) {
+	raw, err := os.ReadFile(config)
+	if err != nil {
+		return "", err
+	}
+	var entries map[string]json.RawMessage
+	var entry struct {
+		Endpoint string `json:"endpoint"`
+	}
+	if session.Endpoint == "" || json.Unmarshal(raw, &entries) != nil ||
+		json.Unmarshal(entries[session.Name], &entry) != nil || entry.Endpoint != session.Endpoint {
+		return "", fmt.Errorf("会话 %q 的实例地址已改变，请刷新后重试", session.Name)
+	}
+	file, err := os.CreateTemp(filepath.Dir(config), ".ssh-session-*.json")
+	if err != nil {
+		return "", err
+	}
+	err = json.NewEncoder(file).Encode(map[string]json.RawMessage{session.Name: entries[session.Name]})
+	if err = errors.Join(err, file.Close()); err != nil {
+		os.Remove(file.Name())
+		return "", err
+	}
+	return file.Name(), nil
+}
+
 func quoteArgForSSHProxy(a string) string {
+	a = strings.ReplaceAll(a, "%", "%%")
+	if os.PathSeparator == '/' {
+		return "'" + strings.ReplaceAll(a, "'", `'\''`) + "'"
+	}
 	if !strings.ContainsAny(a, " \t\n\"") {
 		return a
 	}
@@ -1830,7 +1851,7 @@ func (b *RealBackend) spawnLocalTunnelOnce(sessionName string, vmPort, preferred
 	if oauthPath != "" {
 		proxyArgs = append(proxyArgs, "-c", oauthPath)
 	}
-	proxyArgs = append(proxyArgs, "--config", cfgPath, "ssh", "--proxy-mode", "-s", sessionName, "--colab-internal-mode", "proxy")
+	proxyArgs = append(proxyArgs, "--config", cfgPath, "ssh", "--proxy-mode")
 	quotedProxy := make([]string, len(proxyArgs))
 	for i, a := range proxyArgs {
 		quotedProxy[i] = quoteArgForSSHProxy(a)
@@ -1997,143 +2018,6 @@ func (b *RealBackend) CloseLocalTunnel(tunnelID string) types.AppStateSnapshot {
 	return b.GetStateSnapshot()
 }
 
-func (b *RealBackend) OpenPublicTunnel(sessionName string, vmPort int) (types.PublicTunnel, error) {
-	if vmPort == 8080 {
-		return types.PublicTunnel{}, errors.New("VM 端口 8080 被 Colab 系统保留")
-	}
-	b.mu.RLock()
-	var sess *types.SessionInfo
-	for _, s := range b.sessions {
-		if s.Name == sessionName && b.activeAccountID != nil && s.AccountID == *b.activeAccountID {
-			cp := s
-			sess = &cp
-			break
-		}
-	}
-	b.mu.RUnlock()
-	if sess == nil {
-		return types.PublicTunnel{}, fmt.Errorf("未找到会话 %s", sessionName)
-	}
-
-	code := strings.TrimSpace(fmt.Sprintf(`
-import json, os, re, shutil, subprocess, time, urllib.request
-port = %d
-os.makedirs("/content/bin", exist_ok=True)
-os.makedirs("/root/.colab-studio/public-tunnels", exist_ok=True)
-cf = shutil.which("cloudflared") or "/content/bin/cloudflared"
-if not os.path.exists(cf):
-    urllib.request.urlretrieve(
-        "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64",
-        cf,
-    )
-    os.chmod(cf, 0o755)
-log_path = "/root/.colab-studio/public-tunnels/%%d.log" %% port
-meta_path = "/root/.colab-studio/public-tunnels/%%d.json" %% port
-if os.path.exists(meta_path):
-    try:
-        old = json.load(open(meta_path))
-        if old.get("pid"):
-            os.kill(int(old["pid"]), 15)
-    except Exception:
-        pass
-p = subprocess.Popen(
-    [cf, "tunnel", "--url", "http://127.0.0.1:%%d" %% port, "--no-autoupdate"],
-    stdout=open(log_path, "w"),
-    stderr=subprocess.STDOUT,
-    stdin=subprocess.DEVNULL,
-    start_new_session=True,
-)
-url = None
-deadline = time.time() + 30
-while time.time() < deadline:
-    if p.poll() is not None:
-        break
-    try:
-        txt = open(log_path, errors="replace").read()
-        m = re.search(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", txt)
-        if m:
-            url = m.group(0)
-            break
-    except Exception:
-        pass
-    time.sleep(1)
-meta = {"vm_port": port, "pid": p.pid, "url": url, "created_at": time.strftime("%%Y-%%m-%%dT%%H:%%M:%%SZ", time.gmtime())}
-if url:
-    with open(meta_path, "w") as fh:
-        json.dump(meta, fh)
-print(%q + json.dumps(meta))
-`, vmPort, markerJSON))
-
-	res, err := b.ExecuteCodeOnSession(sessionName, code, 90)
-	if err != nil {
-		return types.PublicTunnel{}, err
-	}
-	line, ok := firstMarkerLine(res.Stdout)
-	if !ok {
-		msg := strings.TrimSpace(res.Stderr)
-		if msg == "" {
-			msg = strings.TrimSpace(res.Stdout)
-		}
-		return types.PublicTunnel{}, fmt.Errorf("创建公网隧道失败: %s", msg)
-	}
-	var meta struct {
-		URL       *string `json:"url"`
-		PID       int     `json:"pid"`
-		CreatedAt string  `json:"created_at"`
-	}
-	if err := json.Unmarshal([]byte(line), &meta); err != nil {
-		return types.PublicTunnel{}, err
-	}
-	if meta.URL == nil || *meta.URL == "" {
-		return types.PublicTunnel{}, errors.New("cloudflared 未返回 trycloudflare.com 公网地址")
-	}
-
-	key := fmt.Sprintf("%s:%d", sessionName, vmPort)
-	tunnel := types.PublicTunnel{
-		ID:          fmt.Sprintf("pub-%s-%d", sessionName, vmPort),
-		SessionName: sessionName,
-		AccountID:   sess.AccountID,
-		VMPort:      vmPort,
-		URL:         *meta.URL,
-		PID:         meta.PID,
-		Status:      "connected",
-		CreatedAt:   meta.CreatedAt,
-	}
-
-	b.mu.Lock()
-	b.publicTunnels[key] = tunnel
-	b.syncEndpointTunnelURLsLocked()
-	b.mu.Unlock()
-	b.emitState()
-	return tunnel, nil
-}
-
-func (b *RealBackend) ClosePublicTunnel(sessionName string, vmPort int) types.AppStateSnapshot {
-	code := strings.TrimSpace(fmt.Sprintf(`
-import json, os, signal
-meta_path = "/root/.colab-studio/public-tunnels/%%d.json" %% %d
-if os.path.exists(meta_path):
-    try:
-        meta = json.load(open(meta_path))
-        if meta.get("pid"):
-            os.kill(int(meta["pid"]), signal.SIGTERM)
-    except Exception:
-        pass
-    try:
-        os.remove(meta_path)
-    except OSError:
-        pass
-`, vmPort))
-	_, _ = b.ExecuteCodeOnSession(sessionName, code, 20)
-
-	b.mu.Lock()
-	delete(b.publicTunnels, fmt.Sprintf("%s:%d", sessionName, vmPort))
-	b.syncEndpointTunnelURLsLocked()
-	b.mu.Unlock()
-	b.emitState()
-	return b.GetStateSnapshot()
-}
-
 func (b *RealBackend) syncEndpointTunnelURLsLocked() {
 	for _, run := range b.runs {
 		for i := range run.Endpoints {
@@ -2156,11 +2040,7 @@ func (b *RealBackend) syncEndpointTunnelURLsLocked() {
 				ep.LocalTunnelID = ""
 				ep.LocalURL = ""
 			}
-			if pub, ok := b.publicTunnels[fmt.Sprintf("%s:%d", run.SessionName, ep.VMPort)]; ok && run.State == "ready" && pub.AccountID == run.AccountID {
-				ep.PublicURL = pub.URL + ep.Path
-			} else {
-				ep.PublicURL = ""
-			}
+			ep.PublicURL = ""
 		}
 	}
 }
@@ -2271,6 +2151,10 @@ func (b *RealBackend) StartRun(req types.RunStartRequest) (types.PluginRun, erro
 	if err != nil {
 		return types.PluginRun{}, err
 	}
+	needsSource, err := driveInputs(validated)
+	if err != nil {
+		return types.PluginRun{}, err
+	}
 
 	b.mu.RLock()
 	defAutoStop := b.settings.DefaultAutoStopMinutes
@@ -2324,8 +2208,7 @@ func (b *RealBackend) StartRun(req types.RunStartRequest) (types.PluginRun, erro
 		autoCreatedSession = true
 		rec.AwaitDrive = false
 	}
-	needsSource, err := driveInputs(validated)
-	if err == nil && (needsSource || validated["drive_cache"] == true) {
+	if needsSource || validated["drive_cache"] == true {
 		err = b.EnsureDrive(sessionName)
 		if err != nil && req.FallbackDownload && !needsSource {
 			validated["drive_cache"] = false
@@ -2830,7 +2713,7 @@ func (b *RealBackend) reattachSessions(targetSession string) types.AppStateSnaps
 
 	discoverCode := strings.TrimSpace(fmt.Sprintf(`
 import glob, json, os
-res = {"watchdog": None, "winddown": False, "runs": [], "public_tunnels": [], "gpu": None, "vram_total": 0, "vram_used": 0}
+res = {"watchdog": None, "winddown": False, "runs": [], "gpu": None, "vram_total": 0, "vram_used": 0}
 try:
     import subprocess
     out = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total,memory.used", "--format=csv,noheader,nounits"], capture_output=True, text=True, check=True).stdout.strip().splitlines()[0]
@@ -2875,20 +2758,6 @@ for mp in sorted(glob.glob("/root/.colab-studio/runs/*/meta.json")):
         except Exception:
             pass
     res["runs"].append({"meta": meta, "status": st, "alive": alive, "tail": tail})
-for tp in sorted(glob.glob("/root/.colab-studio/public-tunnels/*.json")):
-    try:
-        t = json.load(open(tp))
-        alive = False
-        if t.get("pid"):
-            try:
-                os.kill(int(t["pid"]), 0)
-                alive = True
-            except Exception:
-                pass
-        if alive and t.get("url"):
-            res["public_tunnels"].append(t)
-    except Exception:
-        pass
 print(%q + json.dumps(res))
 `, markerJSON))
 
@@ -2933,12 +2802,6 @@ print(%q + json.dumps(res))
 				Alive bool     `json:"alive"`
 				Tail  []string `json:"tail"`
 			} `json:"runs"`
-			PublicTunnels []struct {
-				VMPort    int    `json:"vm_port"`
-				PID       int    `json:"pid"`
-				URL       string `json:"url"`
-				CreatedAt string `json:"created_at"`
-			} `json:"public_tunnels"`
 		}
 		if json.Unmarshal([]byte(line), &info) != nil {
 			continue
@@ -3004,24 +2867,6 @@ print(%q + json.dumps(res))
 						WinddownActive: info.Winddown,
 					}
 				}
-			}
-		}
-
-		for _, pt := range info.PublicTunnels {
-			createdAt := pt.CreatedAt
-			if createdAt == "" {
-				createdAt = time.Now().UTC().Format(time.RFC3339Nano)
-			}
-			key := fmt.Sprintf("%s:%d", sess.Name, pt.VMPort)
-			b.publicTunnels[key] = types.PublicTunnel{
-				ID:          fmt.Sprintf("pub-%s-%d", sess.Name, pt.VMPort),
-				SessionName: sess.Name,
-				AccountID:   sess.AccountID,
-				VMPort:      pt.VMPort,
-				URL:         pt.URL,
-				PID:         pt.PID,
-				Status:      "connected",
-				CreatedAt:   createdAt,
 			}
 		}
 
@@ -3166,133 +3011,6 @@ print(%q + json.dumps(res))
 	b.mu.Unlock()
 	b.emitState()
 	return snap
-}
-
-func (b *RealBackend) ProxyRunRequest(w http.ResponseWriter, r *http.Request, runID string, subPath string) {
-	b.mu.RLock()
-	run, exists := b.runs[runID]
-	exists = exists && run.State == "ready" && b.activeAccountID != nil && *b.activeAccountID == run.AccountID
-	var ep *types.RunEndpointInfo
-	if exists {
-		for i := range run.Endpoints {
-			if run.Endpoints[i].Kind == "openai" {
-				cp := run.Endpoints[i]
-				ep = &cp
-				break
-			}
-		}
-		if ep == nil && len(run.Endpoints) > 0 {
-			cp := run.Endpoints[0]
-			ep = &cp
-		}
-	}
-	var sessionName string
-	if exists {
-		sessionName = run.SessionName
-	}
-	var local *types.LocalTunnel
-	if ep != nil {
-		for _, entry := range b.localTunnels {
-			entry.mu.Lock()
-			inf := entry.info
-			entry.mu.Unlock()
-			if inf.AccountID == run.AccountID && inf.SessionName == sessionName && inf.VMPort == ep.VMPort && inf.Status == "connected" {
-				cp := inf
-				local = &cp
-				break
-			}
-		}
-	}
-	b.mu.RUnlock()
-
-	if !exists {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "Run not found"})
-		return
-	}
-	if ep == nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Run has no endpoint"})
-		return
-	}
-	b.SetBusy(sessionName, true)
-	defer b.SetBusy(sessionName, false)
-	if local == nil {
-		opened, err := b.OpenLocalTunnel(sessionName, ep.VMPort, 0)
-		if err != nil {
-			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
-			return
-		}
-		local = &opened
-	}
-	if local.Status != "connected" {
-		msg := local.Error
-		if msg == "" {
-			msg = "Local SSH tunnel unavailable"
-		}
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": msg})
-		return
-	}
-
-	cleanSub := subPath
-	if !strings.HasPrefix(cleanSub, "/") {
-		cleanSub = "/" + cleanSub
-	}
-	targetURL := local.URL + cleanSub
-	if r.URL.RawQuery != "" {
-		targetURL += "?" + r.URL.RawQuery
-	}
-
-	var bodyReader io.Reader
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		bodyReader = r.Body
-	}
-	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, bodyReader)
-	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
-		return
-	}
-	for k, vals := range r.Header {
-		lk := strings.ToLower(k)
-		if lk == "host" || lk == "content-length" {
-			continue
-		}
-		for _, v := range vals {
-			upReq.Header.Add(k, v)
-		}
-	}
-
-	client := &http.Client{
-		Transport: &http.Transport{Proxy: nil},
-	}
-	resp, err := client.Do(upReq)
-	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
-		return
-	}
-	defer resp.Body.Close()
-
-	for k, vals := range resp.Header {
-		for _, v := range vals {
-			w.Header().Add(k, v)
-		}
-	}
-	w.WriteHeader(resp.StatusCode)
-
-	flusher, _ := w.(http.Flusher)
-	buf := make([]byte, 8192)
-	for {
-		n, rerr := resp.Body.Read(buf)
-		if n > 0 {
-			if _, werr := w.Write(buf[:n]); werr != nil {
-				return
-			}
-			if flusher != nil {
-				flusher.Flush()
-			}
-		}
-		if rerr != nil {
-			return
-		}
-	}
 }
 
 func (b *RealBackend) UpdateSettings(patchJSON []byte) (types.AppSettings, error) {

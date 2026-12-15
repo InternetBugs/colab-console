@@ -1,6 +1,7 @@
 package plugins
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"io/fs"
@@ -688,5 +689,44 @@ func ValidateRunInputs(manifest types.PluginManifest, rawInputs map[string]any) 
 			out[def.ID] = fmt.Sprint(raw)
 		}
 	}
+	if manifest.ID == "comfyui" {
+		if err := validateComfyInputs(out); err != nil {
+			return nil, err
+		}
+	}
 	return out, nil
+}
+
+var commitSHA = regexp.MustCompile(`^[a-fA-F0-9]{40}$`)
+
+func validateComfyInputs(inputs map[string]any) error {
+	if revision, ok := inputs["comfy_revision"].(string); ok && !commitSHA.MatchString(revision) {
+		return fmt.Errorf("ComfyUI 版本需要完整的 40 位提交 SHA")
+	}
+	if raw, ok := inputs["custom_nodes_json"].(string); ok {
+		var nodes []struct{ Repo, Revision string }
+		if json.Unmarshal([]byte(raw), &nodes) != nil || nodes == nil {
+			return fmt.Errorf("自定义节点需要 JSON 数组")
+		}
+		for _, node := range nodes {
+			if !strings.HasPrefix(node.Repo, "https://") || !commitSHA.MatchString(node.Revision) {
+				return fmt.Errorf("自定义节点需要 HTTPS 仓库和完整的 40 位提交 SHA")
+			}
+		}
+	}
+	if raw, ok := inputs["requirements_json"].(string); ok {
+		var deps []string
+		if json.Unmarshal([]byte(raw), &deps) != nil || deps == nil {
+			return fmt.Errorf("额外依赖需要 JSON 字符串数组")
+		}
+	}
+	for _, key := range []string{"workflow_json", "edit_workflow_json"} {
+		if raw, ok := inputs[key].(string); ok {
+			var workflow map[string]json.RawMessage
+			if json.Unmarshal([]byte(raw), &workflow) != nil || len(workflow) == 0 {
+				return fmt.Errorf("%s 需要非空 JSON 对象", key)
+			}
+		}
+	}
+	return nil
 }

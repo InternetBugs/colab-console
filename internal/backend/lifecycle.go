@@ -273,11 +273,6 @@ func (b *RealBackend) detachTunnels(account, name string) {
 			delete(b.localTunnels, id)
 		}
 	}
-	for key, tunnel := range b.publicTunnels {
-		if tunnel.SessionName == name && tunnel.AccountID == account {
-			delete(b.publicTunnels, key)
-		}
-	}
 	b.syncEndpointTunnelURLsLocked()
 	b.mu.Unlock()
 	for _, tunnel := range stale {

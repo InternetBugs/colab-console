@@ -400,14 +400,13 @@ func mountAPIRoutes(mux *http.ServeMux, b *backend.RealBackend) {
 		jsonResponse(w, http.StatusOK, map[string]any{"models": models})
 	})
 
-	// Runs & Inference Proxy
+	// Plugin runs
 	mux.HandleFunc("POST /api/runs", func(w http.ResponseWriter, r *http.Request) {
 		var body types.RunStartRequest
 		if err := readJSONBody(r, &body, false); err != nil {
 			jsonErr(w, http.StatusBadRequest, err)
 			return
 		}
-		body.OpenPublicTunnel = false
 		run, err := b.StartRun(body)
 		if err != nil {
 			jsonErr(w, http.StatusBadRequest, err)
