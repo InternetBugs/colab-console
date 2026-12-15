@@ -1,6 +1,7 @@
 api = 1
 id = "comfyui"
-version = "0.1.0"
+version = "0.2.0"
+needs = ["hf_token"]
 
 [name]
 en = "Launch ComfyUI Studio"
@@ -14,6 +15,99 @@ zh-CN = "在 Colab GPU 上一键拉起 ComfyUI + Manager，可选自动下载 Ch
 accelerator = "T4"
 min_vram_mib = 0
 high_mem = false
+
+[[inputs]]
+id = "repo"
+type = "hf-model"
+[inputs.label]
+en = "Hugging Face model repository"
+zh-CN = "Hugging Face 模型仓库"
+
+[[inputs]]
+id = "revision"
+type = "text"
+default = "main"
+[inputs.label]
+en = "Hugging Face revision"
+zh-CN = "Hugging Face 版本或提交 SHA"
+
+[[inputs]]
+id = "filename"
+type = "text"
+[inputs.label]
+en = "Model file in the repository"
+zh-CN = "仓库内模型文件路径"
+
+[[inputs]]
+id = "model_url"
+type = "text"
+[inputs.label]
+en = "Direct HTTPS model URL"
+zh-CN = "模型 HTTPS 直链"
+
+[[inputs]]
+id = "drive_source"
+type = "text"
+[inputs.label]
+en = "Drive file relative to ColabStudio/models/"
+zh-CN = "Drive 文件路径（相对 ColabStudio/models/）"
+
+[[inputs]]
+id = "drive_cache"
+type = "bool"
+default = false
+[inputs.label]
+en = "Cache model files on mounted Drive"
+zh-CN = "将模型缓存到已挂载的 Google Drive"
+
+[[inputs]]
+id = "models_json"
+type = "text"
+[inputs.label]
+en = "Model files (JSON array)"
+zh-CN = "模型文件列表（JSON 数组）"
+
+[[inputs]]
+id = "loras_json"
+type = "text"
+[inputs.label]
+en = "LoRA files (JSON array)"
+zh-CN = "LoRA 文件列表（JSON 数组）"
+
+[[inputs]]
+id = "custom_nodes_json"
+type = "text"
+[inputs.label]
+en = "Custom nodes with git SHAs (JSON array)"
+zh-CN = "自定义节点与提交 SHA（JSON 数组）"
+
+[[inputs]]
+id = "requirements_json"
+type = "text"
+[inputs.label]
+en = "Extra pip packages (JSON array)"
+zh-CN = "额外 pip 依赖（JSON 数组）"
+
+[[inputs]]
+id = "workflow_json"
+type = "text"
+[inputs.label]
+en = "Generation workflow (JSON)"
+zh-CN = "文生图工作流（JSON）"
+
+[[inputs]]
+id = "edit_workflow_json"
+type = "text"
+[inputs.label]
+en = "Edit workflow (JSON)"
+zh-CN = "编辑工作流（JSON）"
+
+[[inputs]]
+id = "comfy_revision"
+type = "text"
+[inputs.label]
+en = "ComfyUI git commit SHA"
+zh-CN = "ComfyUI 提交 SHA"
 
 [[inputs]]
 id = "checkpoint_url"
@@ -60,8 +154,8 @@ zh-CN = "安装 ComfyUI 与依赖"
 [[stages]]
 id = "models"
 [stages.label]
-en = "Download checkpoint"
-zh-CN = "下载 Checkpoint 模型"
+en = "Prepare model files and workflows"
+zh-CN = "准备模型与工作流"
 
 [[stages]]
 id = "serve"
