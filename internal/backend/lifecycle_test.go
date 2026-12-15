@@ -26,6 +26,7 @@ type simulatedColab struct {
 	events        []string
 	fail          string
 	allocating    chan struct{}
+	allocate      func(name, path string) error
 	probe         func() error
 	launch        chan struct{}
 	resume        chan struct{}
@@ -77,6 +78,9 @@ func (f *simulatedColab) ListSessions(path, _ string) ([]cli.ParsedCliSession, e
 }
 func (f *simulatedColab) NewSession(name string, acc types.Accelerator, _ bool, path, _ string) error {
 	f.count++
+	if f.allocate != nil {
+		return f.allocate(name, path)
+	}
 	if f.fail == "allocation" {
 		return cli.ClassifyCliFailure("", "[colab] Backend returned HTTP 503 while allocating "+string(acc)+".", 1)
 	}
@@ -299,9 +303,12 @@ func TestRetryAfterAllocationFailure(t *testing.T) {
 		t.Fatalf("expected allocation failure, got %v", err)
 	}
 	snapshot := b.GetStateSnapshot()
-	if len(snapshot.Sessions) != 0 || len(snapshot.Runs) != 1 ||
-		snapshot.Runs[0].State != "failed" || !strings.Contains(snapshot.Runs[0].Message, "HTTP 503") {
+	if len(snapshot.Sessions) != 0 || len(snapshot.Runs) != 1 || snapshot.Runs[0].State != "failed" {
 		t.Fatalf("unexpected state after failed allocation: %+v", snapshot.Runs)
+	}
+	message := snapshot.Runs[0].Message
+	if !strings.Contains(message, "L4") || !strings.Contains(message, "HTTP 503") || !strings.Contains(message, "当前没有运行实例") {
+		t.Fatalf("unexpected allocation message: %s", message)
 	}
 	f.fail = ""
 	run, err := b.StartRun(req)
@@ -309,6 +316,63 @@ func TestRetryAfterAllocationFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitForRun(t, b, run.RunID, "ready")
+}
+
+func TestAllocationTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		scenario string
+		message  string
+	}{
+		{"empty", "当前没有运行实例"},
+		{"unknown", "自动同步失败"},
+		{"unbound", "请在「运行实例」中确认"},
+		{"bound", ""},
+	} {
+		t.Run(tc.scenario, func(t *testing.T) {
+			f := newSimulation()
+			b := simulator(t, t.TempDir(), f)
+			f.allocate = func(name, path string) error {
+				switch tc.scenario {
+				case "unknown":
+					f.fail = "assignments"
+				case "bound", "unbound":
+					f.assignments = append(f.assignments, map[string]string{"endpoint": "vm-1", "accelerator": "A100"})
+					if tc.scenario == "bound" {
+						f.config[name] = map[string]string{"name": name, "endpoint": "vm-1"}
+						if err := settings.WriteJSONAtomic(path, f.config); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				return &cli.ColabCliError{Kind: cli.ErrAllocationTimeout, Message: "分配超时"}
+			}
+			run, err := b.StartRun(types.RunStartRequest{PluginID: "llama-cpp", Inputs: map[string]any{"repo": "test/model"}})
+			if f.count != 1 {
+				t.Fatalf("made %d allocation requests", f.count)
+			}
+			if tc.scenario == "bound" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				waitForRun(t, b, run.RunID, "ready")
+				sessions := b.GetStateSnapshot().Sessions
+				if len(sessions) != 1 || sessions[0].Endpoint != "vm-1" || !sessions[0].ManagedByApp || strings.Join(f.events, ",") != "launch" {
+					t.Fatalf("sessions=%+v events=%v", sessions, f.events)
+				}
+				return
+			}
+			snap := b.GetStateSnapshot()
+			if err == nil || len(snap.Runs) != 1 || snap.Runs[0].State != "failed" || !strings.Contains(snap.Runs[0].Message, tc.message) {
+				t.Fatalf("err=%v tasks=%+v", err, snap.Runs)
+			}
+			if len(f.events) != 0 || len(b.runtimes) != 0 {
+				t.Fatalf("acted on an unverified instance: %v", f.events)
+			}
+			if tc.scenario == "unbound" && (len(snap.Sessions) != 1 || !snap.Sessions[0].IsOrphan || len(snap.CostGuardAlerts) == 0) {
+				t.Fatalf("missing unbound assignment or alert: %+v", snap.Sessions)
+			}
+		})
+	}
 }
 
 func TestHardwareProbeConnectionLoss(t *testing.T) {

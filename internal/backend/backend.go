@@ -1446,7 +1446,7 @@ func (b *RealBackend) provisionSession(spec types.ProvisionSpec, run *types.Plug
 			if hardware == "" || spec.Accelerator == types.AcceleratorNone {
 				hardware = "CPU"
 			}
-			message := fmt.Sprintf("正在申请 %s 实例，等待 Colab 分配", hardware)
+			message := fmt.Sprintf("正在申请 %s 实例，等待 Colab 分配，最长 %d 分钟", hardware, cli.AllocationTimeout/time.Minute)
 			if maxAttempts > 1 {
 				message += fmt.Sprintf("（第 %d/%d 次）", attempt, maxAttempts)
 			}
@@ -1457,6 +1457,13 @@ func (b *RealBackend) provisionSession(spec types.ProvisionSpec, run *types.Plug
 		start := time.Now().UTC()
 		newErr := b.cli.NewSession(baseName, spec.Accelerator, spec.HighMem, cfgPath, oauthPath)
 		endpoint := configuredEndpoint(cfgPath, baseName)
+		var cliErr *cli.ColabCliError
+		if errors.As(newErr, &cliErr) && (cliErr.Kind == cli.ErrAllocationTimeout || cliErr.Kind == cli.ErrAllocationRefused) {
+			if run != nil {
+				_ = b.preparationStep(run, "正在向 Colab 核对分配结果")
+			}
+			newErr = b.reconcileAllocation(*activeID, baseName, endpoint, cliErr)
+		}
 		if endpoint == "" {
 			if newErr != nil {
 				return created, newErr
@@ -1497,7 +1504,6 @@ print("` + markerJSON + `" + json.dumps({"gpu": name, "vram_mib": mem}))
 `)
 		probeRes, probeErr := b.cli.ExecPython(baseName, probeCode, cfgPath, oauthPath, nil, 30)
 		// Only the read-only hardware check is safe to replay after losing the reply.
-		var cliErr *cli.ColabCliError
 		if errors.As(probeErr, &cliErr) && cliErr.Kind == cli.ErrConnectionLost {
 			if err := checkCancelled(); err != nil {
 				return created, err

@@ -140,6 +140,36 @@ func (b *RealBackend) reconcileRuntimes(confirmed map[string]bool, sessions []ty
 	}
 }
 
+// A timeout can happen after the CLI has saved the new session. Resume only
+// with that exact binding. An unbound assignment may belong to another client.
+func (b *RealBackend) reconcileAllocation(accountID, name, endpoint string, failure *cli.ColabCliError) error {
+	if !b.syncSessionsFromAccounts()[accountID] {
+		return fmt.Errorf("%w。自动同步失败，请先同步运行实例，确认分配结果后再重试。", failure)
+	}
+	var hasSessions, bound bool
+	b.mu.Lock()
+	b.evaluateCostGuardsLocked()
+	for _, session := range b.sessions {
+		if session.AccountID != accountID {
+			continue
+		}
+		hasSessions = true
+		if endpoint != "" && session.Endpoint == endpoint && session.Name == name && !session.IsOrphan {
+			bound = true
+			break
+		}
+	}
+	b.mu.Unlock()
+	b.emitState()
+	if failure.Kind == cli.ErrAllocationTimeout && bound && configuredEndpoint(b.sessionConfigFor(accountID), name) == endpoint {
+		return nil
+	}
+	if hasSessions {
+		return fmt.Errorf("%w。该账号有运行中的实例，请在「运行实例」中确认后再重试。", failure)
+	}
+	return fmt.Errorf("%w。已自动同步，该账号当前没有运行实例，可稍后重试。", failure)
+}
+
 // The balance delta and integrated hourly rate measure the same account-wide
 // usage. Take the larger estimate without adding them or counting a top-up twice.
 func (rec *runtimeRecord) sample(now time.Time, usage *types.UsageSummary) {
