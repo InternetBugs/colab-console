@@ -1441,6 +1441,19 @@ func (b *RealBackend) provisionSession(spec types.ProvisionSpec, run *types.Plug
 		if configuredEndpoint(cfgPath, baseName) != "" {
 			return created, fmt.Errorf("会话 %q 已被占用", baseName)
 		}
+		if run != nil {
+			hardware := string(spec.Accelerator)
+			if hardware == "" || spec.Accelerator == types.AcceleratorNone {
+				hardware = "CPU"
+			}
+			message := fmt.Sprintf("正在申请 %s 实例，等待 Colab 分配", hardware)
+			if maxAttempts > 1 {
+				message += fmt.Sprintf("（第 %d/%d 次）", attempt, maxAttempts)
+			}
+			if err := b.preparationStep(run, message); err != nil {
+				return created, err
+			}
+		}
 		start := time.Now().UTC()
 		newErr := b.cli.NewSession(baseName, spec.Accelerator, spec.HighMem, cfgPath, oauthPath)
 		endpoint := configuredEndpoint(cfgPath, baseName)
@@ -1517,6 +1530,11 @@ print("` + markerJSON + `" + json.dumps({"gpu": name, "vram_mib": mem}))
 	idleStop := spec.IdleStopMinutes
 	if idleStop == 0 {
 		idleStop = defIdleStop
+	}
+	if run != nil {
+		if err := b.preparationStep(run, "正在配置实例自动停止"); err != nil {
+			return created, err
+		}
 	}
 	watchdog, err := b.deployWatchdog(baseName, cfgPath, oauthPath, autoStop, idleStop)
 	if err != nil {
@@ -2585,10 +2603,9 @@ print(%q + json.dumps({"status": st, "alive": alive, "log": log_chunk, "offset":
 			if st.Stage != "" {
 				r.Stage = st.Stage
 			}
-			if st.Progress != nil {
-				p := *st.Progress
-				r.Progress = &p
-			}
+			// The worker publishes a complete status. A new step can have no
+			// measurable progress even if the previous transfer was at 100%.
+			r.Progress = st.Progress
 			if st.Message != "" {
 				r.Message = redactText(st.Message, secrets)
 			}

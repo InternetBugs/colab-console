@@ -40,10 +40,12 @@ var oauthPromptRe = regexp.MustCompile(`(?i)To authorize colab-cli`)
 var sessionLineRe = regexp.MustCompile(`^\[([^\]]+)\]\s+(\S+)\s*\|\s*(.+)$`)
 
 var (
-	reNotEntitled = regexp.MustCompile(`(?i)Backend rejected accelerator|not have quota|entitlement`)
-	reAllocRef    = regexp.MustCompile(`(?i)Allocation refused|TooManyAssignments|412`)
-	reSshBusy     = regexp.MustCompile(`(?i)429|Already-active SSH session`)
-	reSessionGone = regexp.MustCompile(`(?i)appears to be lost|Session .+ not found|404|401`)
+	reNotEntitled  = regexp.MustCompile(`(?i)Backend rejected accelerator|not have quota|entitlement`)
+	reAllocRef     = regexp.MustCompile(`(?i)Allocation refused|TooManyAssignments|412`)
+	reAllocHTTP    = regexp.MustCompile(`(?i)Backend returned HTTP (502|503|504) while allocating`)
+	reAllocTimeout = regexp.MustCompile(`(?i)Allocation request for .+ timed out`)
+	reSshBusy      = regexp.MustCompile(`(?i)429|Already-active SSH session`)
+	reSessionGone  = regexp.MustCompile(`(?i)appears to be lost|Session .+ not found|404|401`)
 )
 
 type ParsedCliSession struct {
@@ -117,6 +119,12 @@ func ClassifyCliFailure(stdout string, stderr string, exitCode int) *ColabCliErr
 		return &ColabCliError{
 			Kind:    ErrAuthRequired,
 			Message: "Colab CLI 未登录或令牌失效，请在账号页完成登录/授权",
+		}
+	}
+	if match := reAllocHTTP.FindStringSubmatch(combined); match != nil {
+		return &ColabCliError{
+			Kind:    ErrAllocationRefused,
+			Message: fmt.Sprintf("Colab 暂时无法分配实例（HTTP %s），请稍后重试。", match[1]),
 		}
 	}
 	if reNotEntitled.MatchString(combined) {
@@ -232,11 +240,17 @@ func (c *Client) NewSession(name string, acc types.Accelerator, highMem bool, co
 	if highMem {
 		args = append(args, "--high-mem")
 	}
-	_, err := c.runColab(args, RunColabOptions{
+	res, err := c.runColab(args, RunColabOptions{
 		ConfigPath:      configPath,
 		OAuthClientPath: oauthClientPath,
 		Timeout:         180 * time.Second,
 	})
+	if res.ExitCode == 124 || reAllocTimeout.MatchString(res.Stderr) {
+		return &ColabCliError{
+			Kind:    ErrOther,
+			Message: "等待 Colab 分配实例超时。请先同步运行实例，确认分配结果后再重试。",
+		}
+	}
 	return err
 }
 

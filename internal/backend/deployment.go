@@ -303,7 +303,7 @@ func (b *RealBackend) sessionForRun(run *types.PluginRun, req types.RunStartRequ
 			return empty, false, err
 		}
 	}
-	if err := b.preparationStep(run, fmt.Sprintf("正在申请 %s 实例", spec.Accelerator)); err != nil {
+	if err := b.preparationStep(run, "正在核对 Colab 会话"); err != nil {
 		return empty, false, err
 	}
 	created, err := b.provisionSession(spec, run)
