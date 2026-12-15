@@ -7,7 +7,11 @@ Supports local vector validation via:
 
 import atexit
 from contextlib import contextmanager
+from functools import lru_cache
+import hashlib
+import http.client
 import json
+from pathlib import Path
 import os
 import re
 import shlex
@@ -29,10 +33,11 @@ HEARTBEAT = E("PLUGIN_HEARTBEAT", "")
 MODELS = "/content/models"
 BIN_ROOT = "/content/llama-bin"
 SERVER_LOG = os.path.join(RUN_DIR, "server.log")
-FALLBACK_TAG = "b12430"
+FALLBACK_TAG = "b13304"
 NVIDIA_LIB = "/usr/lib64-nvidia"
 
 REPO = E("PLUGIN_INPUT_REPO", "").strip()
+LAZY_MODE = E("PLUGIN_INPUT_LAZY_MODE", "auto")
 QUANT = E("PLUGIN_INPUT_QUANT", "auto").strip() or "auto"
 CTX = int(float(E("PLUGIN_INPUT_CTX", "0") or 0))
 PORT = int(float(E("PLUGIN_INPUT_PORT", "8000") or 8000))
@@ -90,7 +95,7 @@ def is_shard(path):
 
 def is_draft(path):
     base = path.rsplit("/", 1)[-1].lower()
-    return base.startswith("draft-") or "-draft-" in base or "_draft_" in base or ".draft." in base
+    return base.startswith(("draft-", "mtp-", "dflash-")) or "-draft-" in base or "_draft_" in base or ".draft." in base
 
 
 def quant_label(path):
@@ -113,32 +118,30 @@ def is_mmproj(path):
     return "mmproj" in path.rsplit("/", 1)[-1].lower()
 
 
+def shard_names(path):
+    if not is_shard(path):
+        return [path]
+    count = int(path[-10:-5])
+    return [path[:-20] + "-%05d-of-%05d" % (index, count) + path[-5:] for index in range(1, count + 1)]
+
+
 def group(files):
-    by_label, mmproj = {}, []
+    sizes = dict(files)
+    variants, mmproj = [], []
     for path, size in files:
         if not path.lower().endswith(".gguf"):
             continue
         if is_mmproj(path):
             mmproj.append((path, size))
             continue
-        if is_draft(path):
+        if is_draft(path) or (is_shard(path) and path[-19:-14] != "00001"):
             continue
-        label = quant_label(path)
-        if not label:
+        shards = shard_names(path)
+        if not shards or not all(name in sizes for name in shards):
             continue
-        if label in by_label:
-            v = by_label[label]
-            if is_shard(path) or is_shard(v["files"][0]):
-                v["files"].append(path)
-                v["size"] += size
-            elif size > v["size"]:
-                v["files"] = [path]
-                v["size"] = size
-        else:
-            by_label[label] = {"quant": label, "files": [path], "size": size}
-    for v in by_label.values():
-        v["files"].sort()
-    variants = sorted(by_label.values(), key=lambda v: (-v["size"], v["quant"]))
+        variants.append({"quant": quant_label(path) or "GGUF", "files": shards,
+                         "size": sum(sizes[name] for name in shards)})
+    variants.sort(key=lambda v: (-v["size"], v["quant"]))
     return variants, mmproj
 
 
@@ -304,10 +307,6 @@ def http_json(url, data=None, timeout=30, headers=None):
         return json.load(r)
 
 
-def hf_headers():
-    return {"Authorization": "Bearer " + HF_TOKEN} if HF_TOKEN else {}
-
-
 def api_headers():
     return {"Authorization": "Bearer " + API_KEY} if API_KEY else {}
 
@@ -425,14 +424,19 @@ def kv_params(meta):
     return layers * kv_heads * (key_len + val_len) * 2, ctx, has_mtp
 
 
-def read_gguf_header(repo, path, nbytes=16 * 1024 * 1024):
-    url = "https://huggingface.co/%s/resolve/main/%s" % (repo, urllib.parse.quote(path))
-    req = urllib.request.Request(url, headers={"Range": "bytes=0-%d" % (nbytes - 1), **hf_headers()})
+def read_gguf_header(source, nbytes=16 * 1024 * 1024):
     try:
-        with urllib.request.urlopen(req, timeout=120) as r:
-            return parse_gguf_metadata(r.read(nbytes))
-    except Exception as exc:  # noqa: BLE001
-        print("GGUF header unavailable (%s); using conservative estimates" % type(exc).__name__, flush=True)
+        if "drive_source" in source:
+            with drive_path(source["drive_source"]).open("rb") as handle:
+                return parse_gguf_metadata(handle.read(nbytes))
+        if DRIVE_CACHE and source.get("cache_name"):
+            cache = drive_path(source["cache_name"])
+            if cache.is_file():
+                with cache.open("rb") as handle:
+                    return parse_gguf_metadata(handle.read(nbytes))
+        with open_model(source["url"], {"Range": "bytes=0-%d" % (nbytes - 1)}) as response:
+            return parse_gguf_metadata(response.read(nbytes))
+    except OSError:
         return {}
 
 
@@ -506,20 +510,218 @@ def server_env(bindir):
 # ------------------------------------------------------------- model
 
 
-def list_repo_files():
+# Keep this block identical in both workers. Colab receives only worker.py.
+DRIVE_ROOT = Path("/content/drive/MyDrive")
+DRIVE_CACHE = E("PLUGIN_INPUT_DRIVE_CACHE", "").lower() in ("true", "1")
+DRIVE_SOURCE = E("PLUGIN_INPUT_DRIVE_SOURCE", "").strip()
+MODEL_URL = E("PLUGIN_INPUT_MODEL_URL", "").strip()
+FILENAME = E("PLUGIN_INPUT_FILENAME", "").strip()
+REVISION = E("PLUGIN_INPUT_REVISION", "").strip() or "main"
+
+
+def relative(value):
+    if not value or "\\" in value or ":" in value or any(p in ("", ".", "..") for p in value.split("/")):
+        raise ValueError("expected a relative model path")
+    return value
+
+
+def inside(root, name):
+    root = Path(root).resolve()
+    path = root / relative(name)
+    if not path.resolve().is_relative_to(root):
+        raise ValueError("model path escapes its directory")
+    return path
+
+
+def drive_path(name):
+    if not DRIVE_ROOT.is_dir():
+        raise ValueError("mount Google Drive before using the model cache")
+    return inside(DRIVE_ROOT, "ColabStudio/models/" + relative(name))
+
+
+def open_model(url, headers=None):
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme != "https" or not parts.hostname or parts.username is not None:
+        raise ValueError("model URL must use HTTPS")
+    req = urllib.request.Request(url, headers=headers or {})
+    if HF_TOKEN and parts.netloc == "huggingface.co":
+        # Never forward HF credentials to a storage redirect or a custom host.
+        req.add_unredirected_header("Authorization", "Bearer " + HF_TOKEN)
+    return urllib.request.urlopen(req, timeout=120)
+
+
+def retry(operation, label):
+    for attempt in range(3):
+        try:
+            return operation()
+        except urllib.error.HTTPError as exc:
+            if exc.code in (401, 403):
+                raise ValueError("model access denied: check the license and Hugging Face token") from None
+            if exc.code == 404:
+                raise ValueError("model file or revision not found: " + label) from None
+            error = "HTTP %d" % exc.code
+        except (OSError, http.client.HTTPException, json.JSONDecodeError) as exc:
+            error = type(exc).__name__
+            if type(exc) is OSError or getattr(exc, "strerror", None):
+                error += ": " + str(exc.strerror or exc)
+        if attempt < 2:
+            print("retrying %s (%s)" % (label, error), flush=True)
+            time.sleep(2 ** attempt)
+    raise ValueError("transfer failed: %s (%s)" % (label, error))
+
+
+@lru_cache(maxsize=32)
+def repository(repo, revision):
+    if not re.fullmatch(r"[\w.-]+/[\w.-]+", relative(repo), re.ASCII):
+        raise ValueError("expected Hugging Face owner/repository")
+    url = "https://huggingface.co/api/models/%s/revision/%s?blobs=true" % (repo, urllib.parse.quote(revision, safe=""))
+
+    def metadata():
+        with open_model(url) as response:
+            data = json.load(response)
+        return data["sha"], {f["rfilename"]: f for f in data["siblings"]}
+
+    return retry(metadata, repo)
+
+
+def hf_file(repo, revision, name):
+    sha, entries = repository(repo, revision)
+    entry = entries.get(relative(name))
+    if not entry:
+        raise ValueError("missing file in %s: %s" % (repo, name))
+    return dict(url="https://huggingface.co/%s/resolve/%s/%s" % (repo, sha, urllib.parse.quote(name)),
+                cache_name="hf/%s/%s/%s" % (repo, sha, name), size=entry.get("size", 0),
+                sha256=(entry.get("lfs") or {}).get("sha256", ""))
+
+
+def file_digest(handle, output=None):
+    digest = hashlib.sha256()
+    for block in iter(lambda: handle.read(4 * 1024 * 1024), b""):
+        digest.update(block)
+        if output is not None:
+            output.write(block)
+    return digest.hexdigest()
+
+
+def receipt(path):
     try:
-        tree = http_json("https://huggingface.co/api/models/%s/tree/main?recursive=true" % REPO, headers=hf_headers())
-    except urllib.error.HTTPError as exc:
-        hint = " (private or gated: save a Hugging Face token in Settings)" if exc.code in (401, 403) else ""
-        fail("cannot read Hugging Face repo %s: HTTP %d%s" % (REPO, exc.code, hint))
-    except Exception as exc:  # noqa: BLE001
-        fail("cannot read Hugging Face repo %s (%s)" % (REPO, type(exc).__name__))
-    files = []
-    for f in tree:
-        if f.get("type") == "file" and f.get("path", "").lower().endswith(".gguf"):
-            size = (f.get("lfs") or {}).get("size") or f.get("size") or 0
-            files.append((f["path"], int(size)))
+        digest, source = Path(str(path) + ".sha256").read_text().split()
+        return digest, source
+    except (FileNotFoundError, ValueError):
+        return "", ""
+
+
+def write_model(path, reader, expected, size, source):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".%d.part" % os.getpid())
+    try:
+        with reader() as stream, temporary.open("wb") as output:
+            length = getattr(stream, "headers", {}).get("Content-Length")
+            digest = file_digest(stream, output)
+        written = temporary.stat().st_size
+        if (not written or (size and written != size) or (length and written != int(length))
+                or (expected and digest != expected)):
+            raise OSError("model size or SHA-256 mismatch")
+        with temporary.open("rb") as saved:
+            header = saved.read(9)
+        if path.suffix.lower() == ".gguf" and not header.startswith(b"GGUF"):
+            raise OSError("invalid GGUF header")
+        if path.suffix.lower() == ".safetensors" and (header[8:] != b"{" or int.from_bytes(header[:8], "little") + 8 > written):
+            raise OSError("invalid safetensors header")
+        temporary.replace(path)
+        temporary.write_text(digest + " " + source + "\n")
+        temporary.replace(str(path) + ".sha256")
+        return digest
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def stage_file(path, *, url="", drive_source="", cache_name="", size=0, sha256=""):
+    path = Path(path)
+    if drive_source and url:
+        raise ValueError("choose a single model source")
+    source = hashlib.sha256((drive_source or url).encode()).hexdigest()
+    cache = None
+    if drive_source:
+        cache = drive_path(drive_source)
+        if not cache.is_file():
+            raise ValueError("model missing on Drive: " + drive_source)
+        size = size or cache.stat().st_size
+        sha256 = sha256 or receipt(cache)[0]
+        if not sha256:
+            retry(lambda: write_model(path, lambda: cache.open("rb"), "", size, source), path.name)
+            return path
+    elif DRIVE_CACHE:
+        cache = drive_path(cache_name or "url/%s/%s" % (source, path.name))
+    if not sha256:
+        for candidate in (cache, path):
+            if candidate and candidate.is_file():
+                stored, origin = receipt(candidate)
+                if origin == source:
+                    sha256 = stored
+                    break
+    if sha256 and path.is_file() and (not size or path.stat().st_size == size):
+        with path.open("rb") as stream:
+            if file_digest(stream) == sha256:
+                if cache is None or drive_source:
+                    return path
+                if cache.is_file() and cache.stat().st_size == path.stat().st_size:
+                    with cache.open("rb") as stream:
+                        if file_digest(stream) == sha256:
+                            return path
+                retry(lambda: write_model(cache, lambda: path.open("rb"), sha256, size, source), path.name)
+                return path
+    if cache and cache.is_file() and sha256:
+        try:
+            retry(lambda: write_model(path, lambda: cache.open("rb"), sha256, size, source), path.name)
+            return path
+        except ValueError:
+            if drive_source:
+                raise
+    digest = retry(lambda: write_model(path, lambda: open_model(url), sha256, size, source), path.name)
+    if cache:
+        retry(lambda: write_model(cache, lambda: path.open("rb"), digest, size, source), path.name)
+    return path
+
+
+# End standalone model transfer.
+
+
+def direct_files():
+    if DRIVE_SOURCE and MODEL_URL:
+        raise ValueError("choose a single model source")
+    parts = urllib.parse.urlsplit(MODEL_URL)
+    original = DRIVE_SOURCE or urllib.parse.unquote(parts.path)
+    name = Path(original).name
+    if not name.lower().endswith(".gguf"):
+        name = "model.gguf"
+    if DRIVE_SOURCE:
+        relative(DRIVE_SOURCE)
+    files = {}
+    for shard in shard_names(name):
+        if DRIVE_SOURCE:
+            source = Path(DRIVE_SOURCE).with_name(shard).as_posix() if is_shard(name) else DRIVE_SOURCE
+            path = drive_path(source)
+            if not path.is_file():
+                raise ValueError("missing GGUF on Drive: " + source)
+            files[shard] = {"drive_source": source, "size": path.stat().st_size}
+        else:
+            url = MODEL_URL
+            if is_shard(name):
+                url = parts._replace(path=parts.path.rsplit("/", 1)[0] + "/" + urllib.parse.quote(shard)).geturl()
+            files[shard] = {"url": url}
     return files
+
+
+def model_sources():
+    if MODEL_URL or DRIVE_SOURCE:
+        return direct_files()
+    _, entries = repository(REPO, REVISION)
+    if FILENAME and FILENAME not in entries:
+        raise ValueError("missing GGUF: " + FILENAME)
+    wanted = set(shard_names(FILENAME)) if FILENAME else None
+    return {name: hf_file(REPO, REVISION, name) for name in entries
+            if name.lower().endswith(".gguf") and (not wanted or name in wanted or is_mmproj(name))}
 
 
 def pick_mmproj(mmproj):
@@ -534,48 +736,43 @@ def pick_mmproj(mmproj):
     return cands[0]
 
 
-def dir_size(path):
-    total = 0
-    for r, _, fs in os.walk(path):
-        for f in fs:
-            try:
-                total += os.path.getsize(os.path.join(r, f))
-            except OSError:
-                pass
-    return total
-
-
-def download(files, total):
-    run([sys.executable, "-m", "pip", "install", "-q", "-U", "huggingface_hub[hf_xet]"],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    os.makedirs(MODELS, exist_ok=True)
-    start = dir_size(MODELS)
-    done = threading.Event()
-
-    def progress():
-        while not done.wait(10):
-            got = max(0, dir_size(MODELS) - start)
-            status("running", "download", "%.1f / %.1f GB" % (got / 1e9, total / 1e9), progress=got / total if total else None)
-    threading.Thread(target=progress, daemon=True).start()
-    env = {k: v for k, v in os.environ.items() if not k.startswith("PLUGIN_") or k == "PLUGIN_RUN_ID"}
-    if HF_TOKEN:
-        env["HF_TOKEN"] = HF_TOKEN
-    try:
-        with open(os.path.join(RUN_DIR, "download.log"), "w") as log:
-            run(["hf", "download", REPO, *files, "--local-dir", MODELS], stdout=log, stderr=subprocess.STDOUT, env=env)
-    except subprocess.CalledProcessError:
-        tail = ""
-        try:
-            with open(os.path.join(RUN_DIR, "download.log"), errors="replace") as fh:
-                lines = [ln.strip() for ln in fh.readlines() if ln.strip()]
-                tail = redact(" | ".join(lines[-8:]))
-        except OSError:
-            pass
-        if any(tok in tail for tok in ("401", "403", "GatedRepo", "gated repo", "restricted")):
-            fail("model download denied (GatedRepo HTTP 401/403): accept terms on huggingface.co/%s and save HF Token in Accounts, or switch to an ungated repo | %s" % (REPO, tail[-320:]))
-        fail("model download failed: %s" % (tail[-320:] or "see download.log in the run directory"))
-    finally:
-        done.set()
+def prepare_model(gpu, vram):
+    sources = model_sources()
+    # A custom HTTPS endpoint may not send Content-Length or support HEAD.
+    if MODEL_URL:
+        for name, source in sources.items():
+            status("running", "download", "loading " + name)
+            source["size"] = stage_file(inside(MODELS, name), **source).stat().st_size
+    sizes = {name: spec["size"] for name, spec in sources.items()}
+    variants, mmproj = group(list(sizes.items()))
+    if not variants:
+        fail("no complete GGUF model found, check the shard filenames")
+    mm_file = pick_mmproj(mmproj)
+    selected = next((v for v in variants if v["quant"].lower() == QUANT.lower()), variants[-1])
+    first = selected["files"][0]
+    if MODEL_URL:
+        with inside(MODELS, first).open("rb") as handle:
+            gguf = parse_gguf_metadata(handle.read(16 * 1024 * 1024))
+    else:
+        gguf = read_gguf_header(sources[first])
+    # Only Unsloth's Qwen4 layout puts the entire Engram table in a separate shard.
+    if LAZY_MODE != "off":
+        for variant in variants:
+            shards = variant["files"]
+            if (len(shards) == 2 and Path(shards[0]).name.lower().startswith("qwen4-35b-a3b-")
+                    and sizes[shards[1]] == 11_520_258_240):
+                variant["size"] = sizes[shards[0]]
+    choice = plan(variants, sizes.get(mm_file, 0), vram, gguf) if gpu else cpu_plan(variants)
+    status("running", "plan", "%s, KV %s, context %d (%s)" % (choice["quant"], choice["kv"], choice["ctx"], choice["reason"]))
+    files = choice["files"] + ([mm_file] if mm_file else [])
+    total = sum(sizes[f] for f in files)
+    done = 0
+    for name in files:
+        if not MODEL_URL:
+            status("running", "download", "loading %s (%.1f GB)" % (name, sizes[name] / 1e9), progress=done / max(total, 1))
+            stage_file(inside(MODELS, name), **sources[name])
+        done += sizes[name]
+    return choice, mm_file, gguf
 
 
 # ------------------------------------------------------------- server
@@ -604,6 +801,10 @@ def start_server(bindir, model, mm, alias, ctx, kv, mtp):
         "--host", "127.0.0.1",
         "--port", str(PORT),
     ]
+    if LAZY_MODE != "auto":
+        cmd += ["--lazy-mode", LAZY_MODE]
+    if LAZY_MODE == "on":
+        cmd += ["--load-mode", "mmap"]
     if mm:
         cmd += ["--mmproj", mm]
     if mtp:
@@ -792,7 +993,7 @@ def main():
     signal.signal(signal.SIGTERM, on_sigterm)
     busy = threading.Event()
     heartbeat_while(busy)
-    if not REPO:
+    if not (REPO or DRIVE_SOURCE or MODEL_URL):
         fail("missing model repository")
     if PORT == 8080:
         fail("VM port 8080 belongs to Colab; choose another port")
@@ -806,23 +1007,7 @@ def main():
     installer.start()
 
     status("running", "plan", "listing GGUF files")
-    repo_files = list_repo_files()
-    sizes = dict(repo_files)
-    variants, mmproj = group(repo_files)
-    if not variants:
-        fail("%s has no GGUF model files" % REPO)
-    mm_file = pick_mmproj(mmproj)
-    mm_size = dict(mmproj).get(mm_file, 0) if mm_file else 0
-    primary_vars = [v for v in variants if not v["quant"].startswith("NOMTP-")] or variants
-    smallest = primary_vars[-1]["files"][0]
-    gguf = read_gguf_header(REPO, smallest)
-    choice = plan(variants, mm_size, vram, gguf) if gpu else cpu_plan(variants)
-    status("running", "plan", "%s, KV %s, context %d (%s)" % (choice["quant"], choice["kv"], choice["ctx"], choice["reason"]))
-
-    files = choice["files"] + ([mm_file] if mm_file else [])
-    total = sum(sizes.get(f, 0) for f in files)
-    status("running", "download", "downloading %.1f GB" % (total / 1e9), progress=0.0)
-    download(files, total)
+    choice, mm_file, gguf = prepare_model(gpu, vram)
     installer.join()
     if "error" in llama:
         fail(llama["error"])
@@ -840,7 +1025,7 @@ def main():
 
     model = os.path.join(MODELS, choice["files"][0])
     mm = os.path.join(MODELS, mm_file) if mm_file else None
-    alias = ALIAS or default_alias()
+    alias = ALIAS or (Path(model).stem if MODEL_URL or DRIVE_SOURCE else default_alias())
     kv_opts = [choice["kv"]] + (["q8_0"] if KV == "auto" and choice["kv"] == "f16" else [])
     local_meta = {}
     try:
@@ -922,5 +1107,7 @@ if __name__ == "__main__":
         main()
     except SystemExit:
         raise
+    except ValueError as exc:
+        fail(str(exc))
     except Exception as exc:  # noqa: BLE001
         fail("worker error: %s" % type(exc).__name__)

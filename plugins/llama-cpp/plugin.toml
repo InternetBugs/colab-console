@@ -1,6 +1,6 @@
 api = 1
 id = "llama-cpp"
-version = "0.2.0"
+version = "0.3.0"
 needs = ["hf_token"]
 
 [name]
@@ -19,7 +19,6 @@ high_mem = false
 [[inputs]]
 id = "repo"
 type = "hf-model"
-required = true
 default = "JonathanColetti/Qwen3.8-27B-Uncensored-GGUF"
 [inputs.label]
 en = "Model repository"
@@ -29,9 +28,55 @@ en = "A Hugging Face repo containing GGUF files, e.g. JonathanColetti/Qwen3.8-27
 zh-CN = "包含 GGUF 文件的仓库，默认预置免 Token 的 JonathanColetti/Qwen3.8-27B-Uncensored-GGUF。"
 
 [[inputs]]
+id = "revision"
+type = "text"
+default = "main"
+[inputs.label]
+en = "Hugging Face revision"
+zh-CN = "Hugging Face 版本或提交 SHA"
+
+[[inputs]]
+id = "filename"
+type = "text"
+[inputs.label]
+en = "Model file in the repository"
+zh-CN = "仓库内模型文件路径"
+
+[[inputs]]
+id = "model_url"
+type = "text"
+[inputs.label]
+en = "Direct HTTPS model URL"
+zh-CN = "模型 HTTPS 直链"
+
+[[inputs]]
+id = "drive_source"
+type = "text"
+[inputs.label]
+en = "Drive file relative to ColabStudio/models/"
+zh-CN = "Drive 文件路径（相对 ColabStudio/models/）"
+
+[[inputs]]
+id = "drive_cache"
+type = "bool"
+default = false
+[inputs.label]
+en = "Cache model files on mounted Drive"
+zh-CN = "将模型缓存到已挂载的 Google Drive"
+
+[[inputs]]
+id = "lazy_mode"
+type = "select"
+options = ["auto", "on", "off"]
+default = "auto"
+[inputs.label]
+en = "Read large embeddings from disk on demand"
+zh-CN = "从磁盘按需读取大型嵌入权重"
+
+[[inputs]]
 id = "quant"
 type = "select"
-options = ["auto", "Q8_0", "Q6_K", "Q5_K_M", "Q4_K_M", "IQ4_XS", "Q3_K_M", "IQ3_M"]
+options = ["auto", "Q4_0", "UD-Q3_K_XL", "UD-Q4_K_M", "Q8_0", "Q6_K", "Q5_K_M", "Q4_K_M", "IQ4_XS", "Q3_K_M", "IQ3_M"]
 default = "auto"
 [inputs.label]
 en = "Quantisation"
