@@ -238,6 +238,7 @@ type AppSettings struct {
 	DefaultIdleStopMinutes int     `json:"defaultIdleStopMinutes"`
 	SpendCapCu             float64 `json:"spendCapCu"`
 	BalanceFloorCu         float64 `json:"balanceFloorCu"`
+	TrialBudgetCu          float64 `json:"trialBudgetCu"`
 	ExecutionTransport     string  `json:"executionTransport"`
 	OAuthClientPath        string  `json:"oauthClientPath"`
 	HfEndpoint             string  `json:"hfEndpoint"`

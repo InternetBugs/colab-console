@@ -29,8 +29,8 @@ func DefaultSettings() types.AppSettings {
 		Theme:                  "dark",
 		DefaultAutoStopMinutes: 120,
 		DefaultIdleStopMinutes: 30,
-		SpendCapCu:             25,
-		BalanceFloorCu:         5,
+		SpendCapCu:             20,
+		BalanceFloorCu:         30,
 		ExecutionTransport:     "auto",
 		OAuthClientPath:        "",
 		HfEndpoint:             "auto",
@@ -71,6 +71,9 @@ func SaveSettingsPatch(patchJSON []byte, dataDir string) (types.AppSettings, err
 		if err := json.Unmarshal(patchJSON, &cur); err != nil {
 			return cur, err
 		}
+	}
+	if cur.TrialBudgetCu < 0 {
+		return cur, fmt.Errorf("验证预算必须大于或等于 0 CU")
 	}
 	if err := writeJSONAtomic(paths.SettingsPath(dataDir), cur); err != nil {
 		return cur, err

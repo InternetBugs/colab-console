@@ -434,16 +434,19 @@ func (b *RealBackend) evaluateCostGuardsLocked() {
 		if acc.Usage == nil {
 			continue
 		}
-		if b.settings.BalanceFloorCu > 0 && acc.Usage.Balance <= b.settings.BalanceFloorCu && acc.Usage.Assignments > 0 {
-			alerts = append(alerts, fmt.Sprintf("账号 %s 算力余额 (%.1f CU) 已触及安全底线 (%.1f CU)！", acc.Email, acc.Usage.Balance, b.settings.BalanceFloorCu))
+		if b.settings.BalanceFloorCu > 0 && acc.Usage.Balance <= b.settings.BalanceFloorCu {
+			alerts = append(alerts, fmt.Sprintf("账号 %s 余额 (%.1f CU) 已触及提醒值 (%.1f CU)", acc.Email, acc.Usage.Balance, b.settings.BalanceFloorCu))
 		}
 	}
 	for _, s := range b.sessions {
 		if s.IsOrphan {
 			alerts = append(alerts, fmt.Sprintf("检测到未纳管运行时 [%s]（网页端或外部创建），正在持续计费！", s.Endpoint))
 		}
+		if wd := s.Watchdog; wd != nil && !wd.Cancelled && wd.DeadlineEpoch != nil && time.Now().Unix() >= *wd.DeadlineEpoch {
+			alerts = append(alerts, fmt.Sprintf("会话 %s 已到运行时长提醒时间，仍在计费，可手动释放", s.Name))
+		}
 		if s.SpendEstimateCu != nil && b.settings.SpendCapCu > 0 && *s.SpendEstimateCu >= b.settings.SpendCapCu {
-			alerts = append(alerts, fmt.Sprintf("会话 %s 预估消耗 (%.1f CU) 已达到单次消费上限", s.Name, *s.SpendEstimateCu))
+			alerts = append(alerts, fmt.Sprintf("会话 %s 所在账号预估消耗 (%.1f CU) 已达到消费提醒值", s.Name, *s.SpendEstimateCu))
 		}
 	}
 	b.costGuardAlerts = alerts
@@ -1427,8 +1430,16 @@ p = subprocess.Popen(
 print(%q + json.dumps({"pid": p.pid, "deadline_epoch": cfg["deadline_epoch"], "idle_timeout_s": cfg["idle_timeout_s"], "started": cfg["started"]}))
 `, string(b64), deadlinePy, idlePy, markerJSON))
 
-	if _, err := b.cli.ExecPython(sessionName, launchScript, cfgPath, oauthPath, nil, 30); err != nil {
+	result, err := b.cli.ExecPython(sessionName, launchScript, cfgPath, oauthPath, nil, 30)
+	if err != nil {
 		return types.WatchdogState{}, err
+	}
+	line, ok := firstMarkerLine(result.Stdout)
+	var launched struct {
+		PID int `json:"pid"`
+	}
+	if !ok || json.Unmarshal([]byte(line), &launched) != nil || launched.PID <= 1 {
+		return types.WatchdogState{}, errors.New("无法确认闲置自动释放服务已启动")
 	}
 	return types.WatchdogState{
 		DeadlineEpoch:  deadlineEpoch,
@@ -1497,6 +1508,7 @@ print(%q + json.dumps(cfg))
 					}
 				}
 			}
+			b.evaluateCostGuardsLocked()
 			b.mu.Unlock()
 		}
 	}
@@ -2375,6 +2387,16 @@ script_path = os.path.join(run_dir, %s)
 with open(script_path, "wb") as fh:
     fh.write(base64.b64decode(%s))
 env = dict(os.environ)
+wd_path = "/root/.colab-studio/watchdog/watchdog.json"
+if os.path.exists(wd_path):
+    with open(wd_path) as fh:
+        cfg = json.load(fh)
+    cfg["comfy_port"] = int(env.get("PLUGIN_INPUT_PORT", 8188)) if env.get("PLUGIN_ID") == "comfyui" else None
+    with open(wd_path + ".tmp", "w") as fh:
+        json.dump(cfg, fh)
+    os.replace(wd_path + ".tmp", wd_path)
+    with open("/root/.colab-studio/heartbeat", "a") as fh:
+        os.utime(fh.name, None)
 cmd = [sys.executable, "-u", script_path] if script_path.endswith(".py") else ["bash", script_path]
 p = subprocess.Popen(
     cmd,

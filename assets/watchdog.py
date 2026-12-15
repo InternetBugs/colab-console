@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Colab Studio VM watchdog (stdlib only).
 
-Deployed detached on the Colab VM right after provisioning. Enforces an
-absolute deadline and an optional idle rule, then releases the runtime with
-``POST http://$TBE_RUNTIME_ADDR/unassign``.
+The console displays deadline reminders. This detached VM process releases
+the runtime only after sustained inactivity, even if the console is offline.
 """
 
 import argparse
@@ -27,7 +26,7 @@ class Watchdog:
         self.marker = os.path.join(os.path.dirname(os.path.abspath(config_path)), "winddown")
         self.config = {}
         self.log_path = None
-        self.last_gpu_busy = 0.0
+        self.last_busy = 0.0
         self.started = time.time()
 
     def log(self, message):
@@ -92,6 +91,11 @@ class Watchdog:
             self.log("cannot release (%s): TBE_RUNTIME_ADDR unknown" % reason)
             return False
         for attempt in range(1, RELEASE_ATTEMPTS + 1):
+            # A new request may have arrived during a previous retry.
+            self.load()
+            idle = self.config.get("idle_timeout_s")
+            if self.config.get("cancelled") or not idle or self.idle_for(time.time()) < idle:
+                return False
             try:
                 request = urllib.request.Request("http://%s/unassign" % addr, data=b"", method="POST")
                 with urllib.request.urlopen(request, timeout=30) as response:
@@ -105,6 +109,18 @@ class Watchdog:
             time.sleep(10)
         return False
 
+    def comfy_busy(self):
+        port = self.config.get("comfy_port")
+        if not isinstance(port, int) or not 1 <= port <= 65535:
+            return False
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:%d/queue" % port, timeout=3) as response:
+                queue = json.load(response)
+            return bool(queue.get("queue_running") or queue.get("queue_pending"))
+        except (OSError, ValueError, AttributeError):
+            # The worker may still be starting or may have exited.
+            return False
+
     def idle_for(self, now):
         heartbeat = self.config.get("heartbeat")
         last = self.started
@@ -114,9 +130,9 @@ class Watchdog:
             except OSError:
                 pass
         util = self.gpu_utilisation()
-        if util is not None and util >= GPU_BUSY_PERCENT:
-            self.last_gpu_busy = now
-        return now - max(last, self.last_gpu_busy)
+        if (util is not None and util >= GPU_BUSY_PERCENT) or self.comfy_busy():
+            self.last_busy = now
+        return now - max(last, self.last_busy)
 
     def clear_winddown(self):
         self.winddown_for = None
@@ -167,25 +183,13 @@ class Watchdog:
                 self.log("cancelled; exiting without releasing")
                 return 0
             now = time.time()
-            deadline = self.config.get("deadline_epoch")
-            if not isinstance(deadline, (int, float)):
-                if self.winddown_for is not None:
-                    self.clear_winddown()
-            else:
-                grace = self.config.get("grace_s", 300)
-                grace = grace if isinstance(grace, (int, float)) and grace >= 0 else 300
-                if self.winddown_for is not None and deadline != self.winddown_for and now < deadline - grace:
-                    self.log("deadline extended; wind-down reset")
-                    self.clear_winddown()
-                if self.winddown_for is None and now >= deadline - grace and now < deadline:
-                    self.winddown(deadline)
-                    continue
-            if isinstance(deadline, (int, float)) and now >= deadline:
-                if self.release("deadline"):
-                    return 0
             idle = self.config.get("idle_timeout_s")
             if isinstance(idle, (int, float)) and idle > 0:
                 idle_s = self.idle_for(now)
+                if self.hooks and idle_s >= idle and self.winddown_for is None:
+                    self.winddown(now + self.config.get("grace_s", 300))
+                if idle_s < idle and self.winddown_for is not None:
+                    self.clear_winddown()
                 if idle_s >= idle:
                     if self.release("idle for %ds" % idle_s):
                         return 0
