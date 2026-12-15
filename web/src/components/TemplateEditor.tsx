@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { api, pickText, type Accelerator, type AppStateSnapshot, type PluginManifest } from "../api";
 import { deploymentName, isDeploying, type Template } from "../console";
 import { CancelRunButton } from "../pages/DeploymentsPage";
+import { DeploymentProgress } from "./DeploymentProgress";
 import { GgufFit } from "./GgufFit";
 import { Notice, errorText, uniqueId } from "./WorkbenchNotice";
 
@@ -263,7 +264,7 @@ export function TemplateEditor({ template, state, busy, error, close, save, depl
               <select value={draft.gpu} disabled={!!session} onChange={e => update({ gpu: e.target.value as Accelerator })}>
                 {accelerators.map(acc => {
                   const specs = account?.eligibleSpecs?.filter(s => s.accelerator === acc);
-                  const hint = specs?.length ? (specs.some(s => s.eligible) ? "（可用）" : "（无权限）") : "";
+                  const hint = specs?.length ? (specs.some(s => s.eligible) ? "（可申请）" : "（无权限）") : "";
                   return <option key={acc} value={acc}>{acc === "NONE" ? "CPU" : acc}{hint}</option>;
                 })}
               </select>
@@ -331,12 +332,14 @@ export function TemplateEditor({ template, state, busy, error, close, save, depl
         </div>
         <footer className="wb-stack">
           {(validation || error) && <Notice error message={validation || error} />}
-          {deploying && (
+          {deploying ? (
             <div className="wb-wrap">
-              <p className="cc-grow" role="status">{deploymentName(deploying)} · {deploying.message}</p>
+              <DeploymentProgress run={deploying} title={deploymentName(deploying)} />
               <a href="#deployments">查看任务</a>
               <CancelRunButton key={deploying.runId} run={deploying} />
             </div>
+          ) : busy === "deploy" && (
+            <progress className="cc-progress" aria-label="正在提交部署请求" />
           )}
           <div className="wb-wrap">
             <button type="submit" value="save" className="wb-push" disabled={locked || !plugin}><Save size={15} />

@@ -611,22 +611,41 @@ input[type="checkbox"] {
   column-gap: 14px;
   margin-top: 5px;
 }
-.cc-deployment progress[value] {
+.cc-deployment-progress {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.wb-wrap > .cc-deployment-progress {
+  flex: 1 1 320px;
+}
+.cc-deployment-progress .cc-grow {
+  flex-basis: 150px;
+}
+.cc-deployment-progress .cc-percent {
+  color: var(--accent);
+  white-space: nowrap;
+}
+.cc-deployment-progress progress {
   display: block;
+  min-width: 0;
+}
+.cc-deployment-progress progress[value] {
   appearance: none;
-  margin-top: 10px;
   border: 0;
   border-radius: 4px;
   overflow: hidden;
   background: var(--line);
 }
-.cc-deployment progress::-webkit-progress-bar {
+.cc-deployment-progress progress[value]::-webkit-progress-bar {
   background: var(--line);
 }
-.cc-deployment progress::-webkit-progress-value {
+.cc-deployment-progress progress[value]::-webkit-progress-value {
   background: var(--accent);
 }
-.cc-deployment progress::-moz-progress-bar {
+.cc-deployment-progress progress[value]::-moz-progress-bar {
   background: var(--accent);
 }
 .cc-table {

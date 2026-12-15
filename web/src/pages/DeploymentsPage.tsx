@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { ArrowUpRight, ExternalLink, ListChecks, Square } from "lucide-react";
 import { api, pickText, type AppStateSnapshot, type PluginRun } from "../api";
+import { DeploymentProgress } from "../components/DeploymentProgress";
 import { deploymentLists, deploymentName, isDeploying, runLabel, type ConsoleInfo } from "../console";
 
 interface Props {
@@ -48,7 +49,6 @@ export function DeploymentCard({ run, state, info }: Props & { run: PluginRun })
   const account = state.accounts.find((a) => a.id === run.accountId);
   const stage = state.plugins.find((p) => p.id === run.pluginId)?.stages?.find((s) => s.id === run.stage);
   const phase = pickText(stage?.label, "zh-CN") || run.stage;
-  const progress = run.progress == null ? null : Math.round(run.progress * (run.progress > 1 ? 1 : 100));
   const owner = account?.label || account?.email || run.accountId;
   return (
     <section className="cc-panel cc-stack cc-deployment" data-state={run.state}>
@@ -66,19 +66,13 @@ export function DeploymentCard({ run, state, info }: Props & { run: PluginRun })
         </div>
         {active && <CancelRunButton run={run} />}
       </div>
-      {(phase || run.message || active) && (
-        <div>
-          <div className="cc-row" role="status">
-            <p className="cc-grow">
-              {phase && run.state !== "cancelled" && <strong>{phase}　</strong>}
-              {run.message}
-            </p>
-            {active && progress != null && <span>{progress}%</span>}
-          </div>
-          {active && (
-            <progress className="cc-progress" aria-label="部署进度" value={progress ?? undefined} max={100} />
-          )}
-        </div>
+      {active ? (
+        <DeploymentProgress run={run} title={run.state === "running" ? phase : undefined} />
+      ) : (phase || run.message) && (
+        <p role="status">
+          {phase && run.state !== "cancelled" && <strong>{phase}　</strong>}
+          {run.message}
+        </p>
       )}
       {run.state === "ready" && (
         <div className="cc-actions">

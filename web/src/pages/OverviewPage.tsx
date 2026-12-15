@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { ArrowRight, ArrowUpRight, Box, Cpu, Image, Plus, Power, Sparkles } from "lucide-react";
 import { api, type AppStateSnapshot, type SessionInfo } from "../api";
+import { DeploymentProgress } from "../components/DeploymentProgress";
 import { deploymentName, isDeploying, localDate, runLabel, type ConsoleInfo, type Stats, type Template } from "../console";
 import { CancelRunButton } from "./DeploymentsPage";
 
@@ -120,17 +121,18 @@ export default function OverviewPage({
                       ? "选择模型开始部署"
                       : "连接你的 Google 账号"}
               </h3>
-              <p className="cc-muted">
-                {deploying
-                  ? deploying.message
-                  : session
+              {(session || !deploying) && (
+                <p className="cc-muted">
+                  {session
                     ? `${session.gpuName || session.accelerator} · ${session.name}`
                     : account
                       ? "部署时申请 GPU，闲置后自动释放。"
                       : "授权后可查看 Colab 余额并申请 GPU。"}
-              </p>
+                </p>
+              )}
             </div>
           </div>
+          {deploying && <DeploymentProgress run={deploying} />}
           {session?.vramTotalMib ? (
             <div>
               <div className="cc-row cc-muted">
@@ -140,7 +142,7 @@ export default function OverviewPage({
                   {(session.vramTotalMib / 1024).toFixed(1)} GiB
                 </span>
               </div>
-              <progress className="cc-progress" max={session.vramTotalMib} value={session.vramUsedMib || 0} />
+              <progress className="cc-progress" aria-label="显存" max={session.vramTotalMib} value={session.vramUsedMib || 0} />
             </div>
           ) : null}
           <div className="cc-actions">
