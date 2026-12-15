@@ -39,7 +39,7 @@ func DefaultSettings() types.AppSettings {
 	}
 }
 
-func writeJSONAtomic(filePath string, val any) error {
+func WriteJSONAtomic(filePath string, val any) error {
 	if err := os.MkdirAll(filepath.Dir(filePath), 0o755); err != nil {
 		return err
 	}
@@ -75,7 +75,7 @@ func SaveSettingsPatch(patchJSON []byte, dataDir string) (types.AppSettings, err
 	if cur.TrialBudgetCu < 0 {
 		return cur, fmt.Errorf("验证预算必须大于或等于 0 CU")
 	}
-	if err := writeJSONAtomic(paths.SettingsPath(dataDir), cur); err != nil {
+	if err := WriteJSONAtomic(paths.SettingsPath(dataDir), cur); err != nil {
 		return cur, err
 	}
 	return cur, nil
@@ -104,5 +104,5 @@ func SaveStoredAccounts(doc StoredAccountsFile, dataDir string) error {
 	if doc.Accounts == nil {
 		doc.Accounts = make([]StoredAccountRecord, 0)
 	}
-	return writeJSONAtomic(paths.AccountsConfigPath(dataDir), doc)
+	return WriteJSONAtomic(paths.AccountsConfigPath(dataDir), doc)
 }

@@ -32,10 +32,10 @@ import (
 const markerJSON = "__CST_JSON__ "
 
 var (
-	oauthURLRe = regexp.MustCompile(`https://accounts\.google\.com/\S+`)
+	oauthURLRe  = regexp.MustCompile(`https://accounts\.google\.com/\S+`)
 	tunnel429Re = regexp.MustCompile(`(?i)Already-active SSH session|HTTP 429`)
-	cfURLRe    = regexp.MustCompile(`https://[a-zA-Z0-9-]+\.trycloudflare\.com`)
-	nonSlugRe  = regexp.MustCompile(`[^a-z0-9-]+`)
+	cfURLRe     = regexp.MustCompile(`https://[a-zA-Z0-9-]+\.trycloudflare\.com`)
+	nonSlugRe   = regexp.MustCompile(`[^a-z0-9-]+`)
 )
 
 func randHex(nBytes int) string {
@@ -126,16 +126,23 @@ type pendingAddState struct {
 }
 
 type Options struct {
-	Host        *host.HostToolchain
-	Port        int
-	BundledFS   fs.FS
+	Host      *host.HostToolchain
+	Port      int
+	BundledFS fs.FS
 }
 
 type RealBackend struct {
 	Host       *host.HostToolchain
-	cli        *cli.Client
+	cli        colabClient
 	bundledFS  fs.FS
 	serverPort int
+
+	// Serialize account/session transitions, including remote side effects. mu
+	// protects snapshots and is never held across a CLI call.
+	lifecycleMu sync.Mutex
+	deployMu    sync.Mutex
+	runtimes    map[string]*runtimeRecord
+	registryErr error
 
 	subMu       sync.Mutex
 	subscribers map[StateListener]struct{}
@@ -162,6 +169,8 @@ type RealBackend struct {
 	plugins               []types.PluginManifest
 	lastSyncedAt          string
 	costGuardAlerts       []string
+	releaseAlerts         []string
+	lastBudgetAlert       string
 	mcpRuntimeIDBySession map[string]string
 }
 
@@ -207,6 +216,7 @@ func NewRealBackend(opts Options) *RealBackend {
 	}
 	b.mu.Lock()
 	b.hydrateStoredAccountsLocked()
+	b.loadRuntimes()
 	b.mu.Unlock()
 	return b
 }
@@ -449,10 +459,19 @@ func (b *RealBackend) evaluateCostGuardsLocked() {
 			alerts = append(alerts, fmt.Sprintf("会话 %s 所在账号预估消耗 (%.1f CU) 已达到消费提醒值", s.Name, *s.SpendEstimateCu))
 		}
 	}
-	b.costGuardAlerts = alerts
+	if b.lastBudgetAlert != "" {
+		alerts = append(alerts, b.lastBudgetAlert)
+	}
+	b.costGuardAlerts = append(alerts, b.releaseAlerts...)
 }
 
 func (b *RealBackend) SyncAll() types.AppStateSnapshot {
+	b.lifecycleMu.Lock()
+	defer b.lifecycleMu.Unlock()
+	return b.syncAll()
+}
+
+func (b *RealBackend) syncAll() types.AppStateSnapshot {
 	stored := settings.LoadStoredAccounts(b.Host.DataDir)
 	knownIDs := make([]string, 0, len(stored.Accounts))
 	for _, a := range stored.Accounts {
@@ -468,6 +487,7 @@ func (b *RealBackend) SyncAll() types.AppStateSnapshot {
 	}
 
 	if err := b.cli.RunAccountHelper("status", knownIDs, "", &status); err != nil {
+		b.monitorRuntimes()
 		b.mu.Lock()
 		var cliErr *cli.ColabCliError
 		if errors.As(err, &cliErr) && cliErr.Kind == cli.ErrNotInstalled {
@@ -485,12 +505,14 @@ func (b *RealBackend) SyncAll() types.AppStateSnapshot {
 	}
 
 	if !status.OK {
+		b.monitorRuntimes()
 		b.mu.Lock()
 		if status.Error != nil && status.Error.Kind == "keyring_unavailable" {
 			b.keyringStatus = "unavailable"
 			b.keyringDetail = status.Error.Detail
 		}
 		b.hydrateStoredAccountsLocked()
+		b.evaluateCostGuardsLocked()
 		b.lastSyncedAt = time.Now().UTC().Format(time.RFC3339Nano)
 		snap := b.buildSnapshotLocked()
 		b.mu.Unlock()
@@ -503,7 +525,7 @@ func (b *RealBackend) SyncAll() types.AppStateSnapshot {
 		stored.ActiveID = &m
 		_ = settings.SaveStoredAccounts(stored, b.Host.DataDir)
 	} else if status.HasToken && status.Email != nil && len(stored.Accounts) == 0 {
-		if snap, err := b.AdoptActiveAccount(""); err == nil {
+		if snap, err := b.adoptActiveAccount(""); err == nil {
 			return snap
 		}
 	} else {
@@ -535,9 +557,10 @@ func (b *RealBackend) SyncAll() types.AppStateSnapshot {
 	b.mu.Unlock()
 
 	b.checkSecretPresence()
-	b.RefreshUsage()
+	b.refreshUsage()
 	b.syncSessionsFromAccounts()
-	b.ReattachSessions("")
+	b.monitorRuntimes()
+	b.reattachSessions("")
 
 	b.mu.Lock()
 	b.lastSyncedAt = time.Now().UTC().Format(time.RFC3339Nano)
@@ -549,6 +572,15 @@ func (b *RealBackend) SyncAll() types.AppStateSnapshot {
 }
 
 func (b *RealBackend) RefreshUsage() types.AppStateSnapshot {
+	b.lifecycleMu.Lock()
+	defer b.lifecycleMu.Unlock()
+	b.refreshUsage()
+	b.monitorRuntimes()
+	b.emitState()
+	return b.GetStateSnapshot()
+}
+
+func (b *RealBackend) refreshUsage() types.AppStateSnapshot {
 	b.mu.RLock()
 	ids := make([]string, len(b.accounts))
 	for i, a := range b.accounts {
@@ -704,15 +736,17 @@ func (b *RealBackend) syncSessionsFromAccounts() {
 			} `json:"assignments"`
 		} `json:"accounts"`
 	}
-	if err := b.cli.RunAccountHelper("assignments", ids, "", &assignRes); err != nil {
+	if err := b.cli.RunAccountHelper("assignments", ids, "", &assignRes); err != nil || !assignRes.OK {
 		return
 	}
 
 	nextSessions := make([]types.SessionInfo, 0)
+	confirmed := make(map[string]bool)
 	for _, row := range assignRes.Accounts {
 		if !row.OK {
 			continue
 		}
+		confirmed[row.ID] = true
 		cfgPath := b.sessionConfigFor(row.ID)
 		localEntries := make(map[string]struct {
 			Endpoint string `json:"endpoint"`
@@ -739,7 +773,7 @@ func (b *RealBackend) syncSessionsFromAccounts() {
 				sessName = "?"
 			}
 			acc := types.Accelerator(a.Accelerator)
-			if a.Accelerator == "NONE" {
+			if a.Accelerator == "CPU" || a.Accelerator == "NONE" {
 				acc = types.AcceleratorNone
 			}
 			shape := types.ShapeStandard
@@ -756,7 +790,7 @@ func (b *RealBackend) syncSessionsFromAccounts() {
 				Variant:      a.Variant,
 				Shape:        shape,
 				IsOrphan:     localName == "",
-				ManagedByApp: localName != "",
+				ManagedByApp: b.runtimes[runtimeKey(row.ID, a.Endpoint)] != nil,
 			}
 			if hasPrev {
 				si.GpuName = prev.GpuName
@@ -764,29 +798,49 @@ func (b *RealBackend) syncSessionsFromAccounts() {
 				si.VramUsedMib = prev.VramUsedMib
 				si.StartedAt = prev.StartedAt
 				si.Watchdog = prev.Watchdog
+				si.SpendEstimateCu = prev.SpendEstimateCu
+			}
+			if rec := b.runtimes[runtimeKey(row.ID, a.Endpoint)]; rec != nil {
+				si.StartedAt = rec.StartedAt.Format(time.RFC3339Nano)
+				if rec.Name != localName {
+					si.IsOrphan = true // The current CLI binding cannot be trusted for exec.
+				}
 			}
 			nextSessions = append(nextSessions, si)
 		}
 	}
 
+	// Missing or failed rows are inconclusive. Keep ownership and live runs.
+	for _, previous := range prevMap {
+		if !confirmed[previous.AccountID] {
+			nextSessions = append(nextSessions, previous)
+		}
+	}
+	b.reconcileRuntimes(confirmed, nextSessions)
 	activeSessionNames := make(map[string]bool)
 	for _, s := range nextSessions {
 		if !s.IsOrphan {
-			activeSessionNames[s.Name] = true
+			activeSessionNames[runtimeKey(s.AccountID, s.Name)] = true
 		}
 	}
 
 	b.mu.Lock()
 	b.sessions = nextSessions
+	clear(b.mcpRuntimeIDBySession)
+	for _, run := range b.runs {
+		if confirmed[run.AccountID] && !activeSessionNames[runtimeKey(run.AccountID, run.SessionName)] && liveRun(run.State) {
+			b.finishRunLocked(run, "failed", "运行时已离线，请手动重新部署")
+		}
+	}
 	for k, pt := range b.publicTunnels {
-		if !activeSessionNames[pt.SessionName] {
+		if !activeSessionNames[runtimeKey(pt.AccountID, pt.SessionName)] {
 			delete(b.publicTunnels, k)
 		}
 	}
 	var toKill []*tunnelEntry
 	for id, entry := range b.localTunnels {
 		entry.mu.Lock()
-		sn := entry.info.SessionName
+		sn := runtimeKey(entry.info.AccountID, entry.info.SessionName)
 		entry.mu.Unlock()
 		if !activeSessionNames[sn] {
 			toKill = append(toKill, entry)
@@ -825,6 +879,12 @@ func (b *RealBackend) syncSessionsFromAccounts() {
 }
 
 func (b *RealBackend) AdoptActiveAccount(label string) (types.AppStateSnapshot, error) {
+	b.lifecycleMu.Lock()
+	defer b.lifecycleMu.Unlock()
+	return b.adoptActiveAccount(label)
+}
+
+func (b *RealBackend) adoptActiveAccount(label string) (types.AppStateSnapshot, error) {
 	stored := settings.LoadStoredAccounts(b.Host.DataDir)
 	known := make([]string, len(stored.Accounts))
 	for i, a := range stored.Accounts {
@@ -854,7 +914,7 @@ func (b *RealBackend) AdoptActiveAccount(label string) (types.AppStateSnapshot, 
 		m := *status.Matches
 		stored.ActiveID = &m
 		_ = settings.SaveStoredAccounts(stored, b.Host.DataDir)
-		return b.SyncAll(), nil
+		return b.syncAll(), nil
 	}
 
 	existingIDs := make(map[string]bool, len(stored.Accounts))
@@ -900,10 +960,12 @@ func (b *RealBackend) AdoptActiveAccount(label string) (types.AppStateSnapshot, 
 	if err := settings.SaveStoredAccounts(stored, b.Host.DataDir); err != nil {
 		return types.AppStateSnapshot{}, err
 	}
-	return b.SyncAll(), nil
+	return b.syncAll(), nil
 }
 
 func (b *RealBackend) BeginAddAccount() (flowID string, authURL string, err error) {
+	b.lifecycleMu.Lock()
+	defer b.lifecycleMu.Unlock()
 	b.mu.RLock()
 	if b.pendingAdd != nil {
 		fid, aurl := b.pendingAdd.flowID, b.pendingAdd.authURL
@@ -1019,6 +1081,8 @@ func (b *RealBackend) BeginAddAccount() (flowID string, authURL string, err erro
 }
 
 func (b *RealBackend) SubmitAddAccountCode(flowID, code, label string) (types.AppStateSnapshot, error) {
+	b.lifecycleMu.Lock()
+	defer b.lifecycleMu.Unlock()
 	b.mu.RLock()
 	flow := b.pendingAdd
 	b.mu.RUnlock()
@@ -1091,10 +1155,12 @@ func (b *RealBackend) SubmitAddAccountCode(flowID, code, label string) (types.Ap
 	b.mu.Lock()
 	b.pendingAdd = nil
 	b.mu.Unlock()
-	return b.SyncAll(), nil
+	return b.syncAll(), nil
 }
 
 func (b *RealBackend) CancelAddAccount() types.AppStateSnapshot {
+	b.lifecycleMu.Lock()
+	defer b.lifecycleMu.Unlock()
 	b.mu.Lock()
 	flow := b.pendingAdd
 	b.pendingAdd = nil
@@ -1103,10 +1169,16 @@ func (b *RealBackend) CancelAddAccount() types.AppStateSnapshot {
 		flow.cancel()
 	}
 	_ = b.cli.RunAccountHelper("rollback-add", nil, "", &struct{}{})
-	return b.SyncAll()
+	return b.syncAll()
 }
 
 func (b *RealBackend) UseAccount(accountID string) (types.AppStateSnapshot, error) {
+	b.lifecycleMu.Lock()
+	defer b.lifecycleMu.Unlock()
+	return b.useAccount(accountID)
+}
+
+func (b *RealBackend) useAccount(accountID string) (types.AppStateSnapshot, error) {
 	stored := settings.LoadStoredAccounts(b.Host.DataDir)
 	known := make([]string, len(stored.Accounts))
 	found := false
@@ -1149,10 +1221,12 @@ func (b *RealBackend) UseAccount(accountID string) (types.AppStateSnapshot, erro
 
 	stored.ActiveID = &accountID
 	_ = settings.SaveStoredAccounts(stored, b.Host.DataDir)
-	return b.SyncAll(), nil
+	return b.syncAll(), nil
 }
 
 func (b *RealBackend) RemoveAccount(accountID string) (types.AppStateSnapshot, error) {
+	b.lifecycleMu.Lock()
+	defer b.lifecycleMu.Unlock()
 	stored := settings.LoadStoredAccounts(b.Host.DataDir)
 	known := make([]string, len(stored.Accounts))
 	for i, a := range stored.Accounts {
@@ -1189,7 +1263,7 @@ func (b *RealBackend) RemoveAccount(accountID string) (types.AppStateSnapshot, e
 		}
 	}
 	_ = settings.SaveStoredAccounts(stored, b.Host.DataDir)
-	return b.SyncAll(), nil
+	return b.syncAll(), nil
 }
 
 func (b *RealBackend) SetSecret(name, value string) error {
@@ -1220,15 +1294,29 @@ func (b *RealBackend) DeleteSecret(name string) error {
 }
 
 func (b *RealBackend) ProvisionSession(spec types.ProvisionSpec) (types.SessionInfo, error) {
+	if !b.deployMu.TryLock() {
+		return types.SessionInfo{}, errDeploying
+	}
+	defer b.deployMu.Unlock()
+	b.lifecycleMu.Lock()
+	defer b.lifecycleMu.Unlock()
+	return b.provisionSession(spec)
+}
+
+func (b *RealBackend) provisionSession(spec types.ProvisionSpec) (created types.SessionInfo, err error) {
+	if b.registryErr != nil {
+		return created, b.registryErr
+	}
 	b.mu.RLock()
 	activeID := b.activeAccountID
 	oauthPath := b.settings.OAuthClientPath
 	defAutoStop := b.settings.DefaultAutoStopMinutes
 	defIdleStop := b.settings.DefaultIdleStopMinutes
+	trialBudget := b.settings.TrialBudgetCu
 	b.mu.RUnlock()
 
 	if spec.AccountID != "" && (activeID == nil || *activeID != spec.AccountID) {
-		if _, err := b.UseAccount(spec.AccountID); err != nil {
+		if _, err := b.useAccount(spec.AccountID); err != nil {
 			return types.SessionInfo{}, err
 		}
 		b.mu.RLock()
@@ -1278,21 +1366,71 @@ func (b *RealBackend) ProvisionSession(spec types.ProvisionSpec) (types.SessionI
 		maxAttempts = 10
 	}
 
-	var createdGpuName string
-	var createdVramTotal int
-
+	var baseline *float64
+	if trialBudget > 0 {
+		var usage struct {
+			Accounts []struct {
+				ID      string   `json:"id"`
+				OK      bool     `json:"ok"`
+				Balance *float64 `json:"balance"`
+			} `json:"accounts"`
+		}
+		if err := b.cli.RunAccountHelper("usage", []string{*activeID}, "", &usage); err != nil {
+			return created, fmt.Errorf("获取验证预算起始余额失败，%w", err)
+		}
+		if len(usage.Accounts) != 1 || !usage.Accounts[0].OK || usage.Accounts[0].ID != *activeID || usage.Accounts[0].Balance == nil {
+			return created, errors.New("无法读取验证预算起始余额，已取消申请")
+		}
+		baseline = usage.Accounts[0].Balance
+	} else {
+		for _, acc := range b.GetStateSnapshot().Accounts {
+			if acc.ID == *activeID && acc.Usage != nil {
+				baseline = &acc.Usage.Balance
+			}
+		}
+	}
+	var allocated *runtimeRecord
+	defer func() {
+		if err != nil && allocated != nil {
+			err = errors.Join(err, b.releaseRuntime(allocated.AccountID, allocated.Endpoint, "创建实例失败"))
+		}
+	}()
+	var gpu struct {
+		Name    string `json:"gpu"`
+		VramMib int    `json:"vram_mib"`
+	}
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		if isCancelled() {
-			return types.SessionInfo{}, errors.New("用户已取消创建会话")
+			return created, errors.New("用户已取消创建会话")
 		}
-		if err := b.cli.NewSession(baseName, spec.Accelerator, spec.HighMem, cfgPath, oauthPath); err != nil {
-			return types.SessionInfo{}, err
+		if configuredEndpoint(cfgPath, baseName) != "" {
+			return created, fmt.Errorf("会话 %q 已被占用", baseName)
+		}
+		start := time.Now().UTC()
+		newErr := b.cli.NewSession(baseName, spec.Accelerator, spec.HighMem, cfgPath, oauthPath)
+		endpoint := configuredEndpoint(cfgPath, baseName)
+		if endpoint == "" {
+			if newErr != nil {
+				return created, newErr
+			}
+			return created, errors.Join(errors.New("新实例缺少地址，无法确认归属"), b.cli.StopSession(baseName, cfgPath, oauthPath))
+		}
+		for _, old := range existing {
+			if old.Endpoint == endpoint {
+				return created, errors.New("CLI 返回了已有实例，无法确认新实例归属")
+			}
+		}
+		allocated = &runtimeRecord{AccountID: *activeID, Endpoint: endpoint, Name: baseName, StartedAt: start, SampledAt: start, TrialBudget: trialBudget, StartBalance: baseline}
+		b.runtimes[runtimeKey(*activeID, endpoint)] = allocated
+		if err := b.saveRuntimes(); err != nil {
+			return created, err
+		}
+		if newErr != nil {
+			return created, newErr
 		}
 		if isCancelled() {
-			_ = b.cli.StopSession(baseName, cfgPath, oauthPath)
-			return types.SessionInfo{}, errors.New("用户已取消创建会话（已释放刚分配的 VM）")
+			return created, errors.New("用户已取消创建会话")
 		}
-
 		probeCode := strings.TrimSpace(`
 import json, subprocess
 name, mem = None, 0
@@ -1308,31 +1446,25 @@ print("` + markerJSON + `" + json.dumps({"gpu": name, "vram_mib": mem}))
 		if err != nil {
 			return types.SessionInfo{}, err
 		}
-		if line, ok := firstMarkerLine(probeRes.Stdout); ok {
-			var parsed struct {
-				GPU     *string `json:"gpu"`
-				VramMib int     `json:"vram_mib"`
-			}
-			if json.Unmarshal([]byte(line), &parsed) == nil {
-				if parsed.GPU != nil {
-					createdGpuName = *parsed.GPU
-				}
-				createdVramTotal = parsed.VramMib
-			}
+		line, ok := firstMarkerLine(probeRes.Stdout)
+		if !ok || json.Unmarshal([]byte(line), &gpu) != nil {
+			return created, errors.New("读取实例硬件信息失败")
 		}
-
-		if spec.MinVramMib > 0 && createdVramTotal > 0 && createdVramTotal < spec.MinVramMib {
-			_ = b.cli.StopSession(baseName, cfgPath, oauthPath)
-			if attempt == maxAttempts {
-				lbl := createdGpuName
-				if lbl == "" {
-					lbl = "GPU"
-				}
-				return types.SessionInfo{}, fmt.Errorf("连续 %d 次分配到 %s (%d MiB)，均低于要求的 %d MiB，已自动退还算力卡", maxAttempts, lbl, createdVramTotal, spec.MinVramMib)
-			}
-			continue
+		if gpu.VramMib >= spec.MinVramMib {
+			break
 		}
-		break
+		// Keep the allocation registered when stopping fails. Never request a
+		// replacement until Colab has acknowledged this stop.
+		allocated = nil
+		if err := b.releaseRuntime(*activeID, endpoint, "显存不足"); err != nil {
+			return created, err
+		}
+		if attempt == maxAttempts {
+			return created, fmt.Errorf("连续 %d 次分配的显存低于 %d MiB，已释放实例", attempt, spec.MinVramMib)
+		}
+		if _, err := b.cli.ListSessions(cfgPath, oauthPath); err != nil {
+			return created, err
+		}
 	}
 
 	autoStop := spec.AutoStopMinutes
@@ -1348,30 +1480,28 @@ print("` + markerJSON + `" + json.dumps({"gpu": name, "vram_mib": mem}))
 		return types.SessionInfo{}, err
 	}
 
+	if isCancelled() {
+		return created, errors.New("用户已取消创建会话")
+	}
 	b.syncSessionsFromAccounts()
-
 	b.mu.Lock()
-	var created *types.SessionInfo
 	for i := range b.sessions {
-		if b.sessions[i].Name == baseName {
-			b.sessions[i].GpuName = createdGpuName
-			b.sessions[i].VramTotalMib = createdVramTotal
-			b.sessions[i].StartedAt = time.Now().UTC().Format(time.RFC3339Nano)
-			wdCopy := watchdog
-			b.sessions[i].Watchdog = &wdCopy
-			cp := b.sessions[i]
-			created = &cp
+		s := &b.sessions[i]
+		if s.AccountID == *activeID && s.Endpoint == allocated.Endpoint && s.Name == baseName && !s.IsOrphan {
+			s.GpuName = gpu.Name
+			s.VramTotalMib = gpu.VramMib
+			s.Watchdog = &watchdog
+			created = *s
 			break
 		}
 	}
 	b.evaluateCostGuardsLocked()
 	b.mu.Unlock()
-	b.emitState()
-
-	if created == nil {
-		return types.SessionInfo{}, fmt.Errorf("会话 %s 创建后未在列表中出现", baseName)
+	if created.Endpoint == "" {
+		return created, fmt.Errorf("会话 %s 创建后未在列表中出现", baseName)
 	}
-	return *created, nil
+	b.emitState()
+	return created, nil
 }
 
 func (b *RealBackend) CancelProvision(requestID string) {
@@ -1452,6 +1582,8 @@ print(%q + json.dumps({"pid": p.pid, "deadline_epoch": cfg["deadline_epoch"], "i
 }
 
 func (b *RealBackend) ExtendWatchdog(sessionName string, addMinutes int) (types.AppStateSnapshot, error) {
+	b.lifecycleMu.Lock()
+	defer b.lifecycleMu.Unlock()
 	if addMinutes < 1 {
 		addMinutes = 1
 	}
@@ -1514,97 +1646,6 @@ print(%q + json.dumps(cfg))
 	}
 	b.emitState()
 	return b.GetStateSnapshot(), nil
-}
-
-func (b *RealBackend) StopSession(sessionName, endpoint, accountID string) (types.AppStateSnapshot, error) {
-	b.mu.RLock()
-	activeID := b.activeAccountID
-	oauthPath := b.settings.OAuthClientPath
-	if accountID == "" && activeID != nil {
-		accountID = *activeID
-	}
-	var matchedSess *types.SessionInfo
-	for _, s := range b.sessions {
-		if s.Name == sessionName {
-			cp := s
-			matchedSess = &cp
-			break
-		}
-	}
-	b.mu.RUnlock()
-
-	if sessionName != "" && sessionName != "?" {
-		b.mu.Lock()
-		var toKill []*tunnelEntry
-		for id, entry := range b.localTunnels {
-			entry.mu.Lock()
-			sn := entry.info.SessionName
-			entry.mu.Unlock()
-			if sn == sessionName {
-				toKill = append(toKill, entry)
-				delete(b.localTunnels, id)
-			}
-		}
-		for runID, r := range b.runs {
-			if r.SessionName == sessionName {
-				if cancel, ok := b.runPollCancels[runID]; ok {
-					cancel()
-					delete(b.runPollCancels, runID)
-				}
-				if r.State == "running" || r.State == "starting" {
-					r.State = "cancelled"
-					r.Message = "会话已停止，任务已终止"
-				}
-			}
-		}
-		for k, pt := range b.publicTunnels {
-			if pt.SessionName == sessionName {
-				delete(b.publicTunnels, k)
-			}
-		}
-		b.syncEndpointTunnelURLsLocked()
-		b.mu.Unlock()
-
-		for _, e := range toKill {
-			e.kill()
-		}
-
-		if accountID != "" && (activeID == nil || accountID != *activeID) {
-			if matchedSess != nil && matchedSess.Endpoint != "" {
-				_ = b.cli.RunAccountHelper("unassign", []string{accountID, matchedSess.Endpoint}, "", &struct{}{})
-			}
-		} else {
-			if err := b.cli.StopSession(sessionName, b.sessionConfigFor(accountID), oauthPath); err != nil {
-				return types.AppStateSnapshot{}, err
-			}
-		}
-	} else if endpoint != "" && accountID != "" {
-		var res struct {
-			OK    bool             `json:"ok"`
-			Error *cli.HelperError `json:"error"`
-		}
-		if err := b.cli.RunAccountHelper("unassign", []string{accountID, endpoint}, "", &res); err != nil {
-			return types.AppStateSnapshot{}, err
-		}
-		if !res.OK {
-			detail := "释放未纳管运行时失败"
-			if res.Error != nil && res.Error.Detail != "" {
-				detail = res.Error.Detail
-			}
-			return types.AppStateSnapshot{}, errors.New(detail)
-		}
-	} else {
-		return types.AppStateSnapshot{}, errors.New("停止会话需要提供 sessionName 或 endpoint + accountId")
-	}
-
-	b.syncSessionsFromAccounts()
-	b.RefreshUsage()
-	b.mu.Lock()
-	b.evaluateCostGuardsLocked()
-	snap := b.buildSnapshotLocked()
-	b.mu.Unlock()
-	b.emitState()
-	return snap, nil
 }
 
 func (b *RealBackend) OpenLocalTunnel(sessionName string, vmPort int, localPort int) (types.LocalTunnel, error) {
@@ -2695,6 +2736,12 @@ if os.path.exists(p):
 }
 
 func (b *RealBackend) ReattachSessions(targetSession string) types.AppStateSnapshot {
+	b.lifecycleMu.Lock()
+	defer b.lifecycleMu.Unlock()
+	return b.reattachSessions(targetSession)
+}
+
+func (b *RealBackend) reattachSessions(targetSession string) types.AppStateSnapshot {
 	b.mu.RLock()
 	autoForward := b.settings.AutoForwardPorts
 	candidates := make([]types.SessionInfo, 0)
@@ -3136,11 +3183,12 @@ func (b *RealBackend) ProxyRunRequest(w http.ResponseWriter, r *http.Request, ru
 }
 
 func (b *RealBackend) UpdateSettings(patchJSON []byte) (types.AppSettings, error) {
+	b.mu.Lock()
 	next, err := settings.SaveSettingsPatch(patchJSON, b.Host.DataDir)
 	if err != nil {
+		b.mu.Unlock()
 		return types.AppSettings{}, err
 	}
-	b.mu.Lock()
 	b.settings = next
 	b.Host.SetProxySetting(next.ProxyURL)
 	b.evaluateCostGuardsLocked()
