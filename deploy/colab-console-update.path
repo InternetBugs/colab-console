@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch for confirmed Colab Console updates
+
+[Path]
+PathExists=/var/lib/colab-console/requests/request
+PathExists=/var/lib/colab-console/pending
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,11 @@
+{$CC_ADMIN_HOST} {
+	reverse_proxy 127.0.0.1:4780
+}
+
+{$CC_API_HOST} {
+	reverse_proxy 127.0.0.1:4781
+}
+
+{$CC_COMFY_HOST} {
+	reverse_proxy 127.0.0.1:4782
+}

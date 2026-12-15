@@ -1,0 +1,12 @@
+[Unit]
+Description=Verify and apply Colab Console releases
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/usr/bin/python3 -I /opt/colab-console/manager.py update
+TimeoutStartSec=30min
+PrivateTmp=yes
+ProtectHome=read-only

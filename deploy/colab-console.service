@@ -1,0 +1,30 @@
+[Unit]
+Description=Colab Console
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=colab-console
+Group=colab-console
+WorkingDirectory=/var/lib/colab-console/home
+EnvironmentFile=/etc/colab-console/console.env
+Environment=HOME=/var/lib/colab-console/home
+Environment=COLAB_STUDIO_DATA_DIR=/var/lib/colab-console/home/data
+Environment=COLAB_CONSOLE_KEYRING=1
+Environment=CC_UPDATE_DIR=/var/lib/colab-console
+Environment=PATH=/opt/colab-console/venv/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/colab-console/colab-console --host 127.0.0.1 --port 4780
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/colab-console/home /var/lib/colab-console/requests
+
+[Install]
+WantedBy=multi-user.target
