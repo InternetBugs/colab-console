@@ -32,7 +32,7 @@ export type {
   SessionInfo,
 };
 
-async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+export async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     ...init,
     headers: {
@@ -150,18 +150,10 @@ export const api = {
       `/api/tunnels/local/${encodeURIComponent(id)}`,
       { method: "DELETE" },
     ),
-  openPublicTunnel: (params: { sessionName: string; vmPort: number }) =>
-    requestJson<PublicTunnel>("/api/tunnels/public", {
-      method: "POST",
-      body: JSON.stringify(params),
-    }),
-  closePublicTunnel: (sessionName: string, vmPort: number) =>
-    requestJson<AppStateSnapshot>(
-      `/api/tunnels/public/${encodeURIComponent(sessionName)}/${vmPort}`,
-      { method: "DELETE" },
-    ),
   inspectHf: (params: {
     repo: string;
+    revision?: string;
+    lazyMode?: string;
     quant?: string;
     ctx?: number;
     kv?: string;
@@ -169,6 +161,8 @@ export const api = {
   }) => {
     const q = new URLSearchParams();
     q.set("repo", params.repo);
+    if (params.revision) q.set("revision", params.revision);
+    if (params.lazyMode) q.set("lazy_mode", params.lazyMode);
     if (params.quant) q.set("quant", params.quant);
     if (params.ctx !== undefined) q.set("ctx", String(params.ctx));
     if (params.kv) q.set("kv", params.kv);

@@ -12,8 +12,8 @@ interface Props {
 export function GgufFit({ template, hasToken, update }: Props) {
   const [inspection, setInspection] = useState<HfRepoInspection>();
   const [error, setError] = useState("");
-  const { inputs, gpu } = template;
-  const { quant, ctx, kv, mmproj } = inputs;
+  const { inputs, gpu, revision } = template;
+  const { quant, ctx, kv, mmproj, lazy_mode } = inputs;
   const repo = template.repo.trim();
   const inspect = repo.includes("/") && !inputs.model_url && !inputs.drive_source;
 
@@ -25,7 +25,8 @@ export function GgufFit({ template, hasToken, update }: Props) {
     const timer = window.setTimeout(async () => {
       try {
         const result = await api.inspectHf({
-          repo, quant: String(quant || "auto"), ctx: Number(ctx || 0),
+          repo, revision, lazyMode: String(lazy_mode || "auto"),
+          quant: String(quant || "auto"), ctx: Number(ctx || 0),
           kv: String(kv || "auto"), mmproj: String(mmproj || "auto"),
         });
         if (!stale) setInspection(result);
@@ -34,7 +35,7 @@ export function GgufFit({ template, hasToken, update }: Props) {
       }
     }, 350);
     return () => { stale = true; clearTimeout(timer); };
-  }, [inspect, repo, quant, ctx, kv, mmproj]);
+  }, [inspect, repo, revision, lazy_mode, quant, ctx, kv, mmproj]);
 
   if (!inspect) return null;
   if (error) return <Notice error message={`量化检查失败。${error}`} />;
@@ -56,6 +57,7 @@ export function GgufFit({ template, hasToken, update }: Props) {
         <a href="#accounts">管理账号</a>
         {repo.toLowerCase().includes("qwen3.8-27b") && <button type="button" onClick={() => update({
           repo: "JonathanColetti/Qwen3.8-27B-Uncensored-GGUF", gated: false, revision: "main",
+          inputs: { ...inputs, filename: "", quant: "auto" }, sizeGB: 0,
         })}>切换公开仓库</button>}
       </div>}
       {warning && <small>{warning}</small>}
@@ -63,7 +65,7 @@ export function GgufFit({ template, hasToken, update }: Props) {
         {gpuMatrix?.map(({ gpuLabel, accelerator, fit, error }) => (
           <button key={gpuLabel} type="button" aria-pressed={accelerator === gpu} disabled={!fit}
             title={fit ? "使用这组 GPU、量化与上下文参数" : error}
-            onClick={() => fit && update({ gpu: accelerator, inputs: { ...inputs, quant: fit.quant, kv: fit.kv, ctx: fit.ctx } })}>
+            onClick={() => fit && update({ gpu: accelerator, inputs: { ...inputs, filename: fit.files[0], quant: fit.quant, kv: fit.kv, ctx: fit.ctx } })}>
             <strong>{gpuLabel}</strong>
             {fit ? <>
               <span>{fit.quant} / KV {fit.kv}</span>
@@ -76,7 +78,7 @@ export function GgufFit({ template, hasToken, update }: Props) {
       </div>
       {!!variants?.length && <div className="wb-wrap wb-variants">
         {variants.map(v => <button key={v.quant} type="button" aria-pressed={v.quant === quant}
-          onClick={() => update({ inputs: { ...inputs, quant: v.quant } })}>{v.quant} <small>{formatBytes(v.size)}</small></button>)}
+          onClick={() => update({ inputs: { ...inputs, filename: v.files[0], quant: v.quant }, sizeGB: v.size / 1e9 })}>{v.quant} <small>{formatBytes(v.size)}</small></button>)}
       </div>}
     </div>
   );

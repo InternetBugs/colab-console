@@ -2,7 +2,7 @@ import {
   ArrowUpRight, Boxes, Cpu, Download, Heart, Image, Plus, RefreshCw, Search, Star, Trash2, X,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { api, type Accelerator, type AppStateSnapshot, type PluginRun } from "../api";
+import { api, type Accelerator, type AppStateSnapshot } from "../api";
 import { TemplateEditor, accelerators, newTemplate } from "../components/TemplateEditor";
 import { Notice, errorText, request, uniqueId } from "../components/WorkbenchNotice";
 import type { Template } from "../console";
@@ -86,7 +86,6 @@ function Catalog({ state, templates, mode, reload, initialId }: Props) {
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-  const [run, setRun] = useState<PluginRun>();
   const openedId = useRef<string>(undefined);
   const defaultPlugin = state.plugins.find(p => p.id === "llama-cpp") ?? state.plugins[0];
 
@@ -115,7 +114,6 @@ function Catalog({ state, templates, mode, reload, initialId }: Props) {
     setBusy(name);
     setError("");
     setNotice("");
-    setRun(undefined);
     try {
       setNotice(await perform());
       try {
@@ -159,10 +157,9 @@ function Catalog({ state, templates, mode, reload, initialId }: Props) {
     const target = sessionName ? `将复用实例「${sessionName}」` : "系统会自动复用合适的实例，找不到时会新建实例";
     if (!window.confirm(`${target}。复用时将停止原服务并切换到「${template.name}」，正在处理的请求可能中断。确认部署吗？`)) return;
     return action("deploy", async () => {
-      const response = await request("deploy", "POST", { template, accountId, sessionName });
-      const started: PluginRun = await response.json();
-      setRun(started);
+      await request("deploy", "POST", { template, accountId, sessionName });
       setDraft(undefined);
+      location.hash = "#sessions";
       return `已提交「${template.name}」的部署任务。`;
     });
   }
@@ -194,10 +191,7 @@ function Catalog({ state, templates, mode, reload, initialId }: Props) {
       {market && <HfSearch onSelect={create} />}
       {!draft && error && <Notice error message={error} close={() => setError("")} />}
       {notice && <div className="wb-wrap wb-feedback">
-        <Notice message={notice} close={() => { setNotice(""); setRun(undefined); }} />
-        {run && <button className="wb-primary" onClick={() => { location.hash = "#sessions"; }}>
-          查看实例{run.sessionName && ` ${run.sessionName}`} <ArrowUpRight size={15} />
-        </button>}
+        <Notice message={notice} close={() => setNotice("")} />
       </div>}
       <section className="wb-panel">
         <div className="wb-wrap wb-toolbar">

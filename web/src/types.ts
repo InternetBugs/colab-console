@@ -223,6 +223,7 @@ export interface AppSettings {
   defaultAutoStopMinutes: number;
   defaultIdleStopMinutes: number;
   spendCapCu: number;
+  trialBudgetCu: number;
   balanceFloorCu: number;
   executionTransport: ExecutionTransport;
   oauthClientPath: string;

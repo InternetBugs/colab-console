@@ -78,7 +78,7 @@ function PluginField({ field, value, onChange }: {
   onChange: (value: string | number | boolean) => void;
 }) {
   const title = pickText(field.label, "zh-CN") || field.id;
-  const multiline = field.id.includes("custom_nodes") || field.id === "extra_args";
+  const multiline = field.id.endsWith("_json") || field.id === "extra_args";
   const options = field.options ?? [];
   const text = String(value ?? "");
   if (field.type === "bool") {
@@ -125,8 +125,8 @@ export function TemplateEditor({ template, state, busy, error, close, save, depl
   const [importPath, setImportPath] = useState("");
   const [importing, setImporting] = useState(false);
   const [workflows, setWorkflows] = useState({
-    workflow: jsonText(template.workflow), mapping: jsonText(template.mapping),
-    editWorkflow: jsonText(template.editWorkflow), editMapping: jsonText(template.editMapping),
+    workflow: jsonText(template.workflow) || String(template.inputs.workflow_json || ""), mapping: jsonText(template.mapping),
+    editWorkflow: jsonText(template.editWorkflow) || String(template.inputs.edit_workflow_json || ""), editMapping: jsonText(template.editMapping),
   });
   const plugin = state.plugins.find(p => p.id === draft.pluginId);
   const source = repoField(plugin);
@@ -137,6 +137,11 @@ export function TemplateEditor({ template, state, busy, error, close, save, depl
   const locked = !!busy || importing;
   const showWorkflow = plugin?.id === "comfyui" || !!draft.workflow || !!draft.editWorkflow;
   const handled = new Set([source?.id, "alias", "revision", "drive_cache", "drive_source", "model_url"]);
+  if (showWorkflow) {
+    handled.add("workflow_json");
+    handled.add("edit_workflow_json");
+  }
+  if (plugin?.id === "llama-cpp" || plugin?.id === "vllm") handled.add("api_key");
   const directSource = Boolean(String(inputs.model_url || inputs.drive_source || "").trim());
 
   useEffect(() => {
@@ -151,12 +156,17 @@ export function TemplateEditor({ template, state, busy, error, close, save, depl
   }
 
   function changeInput(key: string, value: string | number | boolean) {
+    if (key === "quant" && plugin?.id === "llama-cpp") {
+      update({ inputs: { ...inputs, quant: value, filename: "" }, sizeGB: 0 });
+      return;
+    }
     update({ inputs: { ...inputs, [key]: value } });
   }
 
   function switchPlugin(next: PluginManifest) {
     const fresh = newTemplate(next, next.provision.accelerator);
     setSessionName("");
+    setWorkflows({ workflow: "", mapping: "", editWorkflow: "", editMapping: "" });
     update({
       pluginId: next.id, inputs: fresh.inputs, gpu: fresh.gpu, repo: fresh.repo,
       revision: fresh.revision, gated: false, sizeGB: 0, workflow: undefined, editWorkflow: undefined,
@@ -184,6 +194,7 @@ export function TemplateEditor({ template, state, busy, error, close, save, depl
     try {
       if (!draft.name.trim()) throw new Error("请填写模板名称。");
       const values = { ...inputs };
+      if (handled.has("api_key")) delete values.api_key;
       const drive = String(values.drive_source ?? "").trim();
       if (/^(?:[/\\]|[a-z]:)|(?:^|[/\\])\.\.(?:[/\\]|$)/i.test(drive)) {
         throw new Error("请使用 Drive 中的相对路径，例如 models/model.gguf。");
@@ -193,7 +204,7 @@ export function TemplateEditor({ template, state, busy, error, close, save, depl
       if (values.model_url !== undefined) values.model_url = String(values.model_url).trim();
       values.drive_cache = !!values.drive_cache;
       const revision = draft.revision.trim() || "main";
-      const alias = draft.alias.trim();
+      const alias = draft.alias.trim() || draft.repo.trim().split("/").pop() || draft.id;
       for (const field of plugin.inputs ?? []) {
         if (field.id === "alias") values.alias = alias;
         if (field.id === "revision") values.revision = revision;
@@ -204,6 +215,8 @@ export function TemplateEditor({ template, state, busy, error, close, save, depl
         ...draft, name: draft.name.trim(), alias, revision, inputs: values, repo: draft.repo.trim(),
       };
       if (showWorkflow) {
+        delete values.workflow_json;
+        delete values.edit_workflow_json;
         const generate = parseWorkflow(workflows.workflow, workflows.mapping, "生成");
         const edit = parseWorkflow(workflows.editWorkflow, workflows.editMapping, "编辑");
         result.workflow = generate.workflow;
@@ -266,7 +279,8 @@ export function TemplateEditor({ template, state, busy, error, close, save, depl
             <div className="wb-grid">
               <label>{source ? pickText(source.label, "zh-CN") : "Hugging Face 仓库"}
                 <input value={draft.repo} required={source?.required && !directSource} placeholder="作者 / 仓库名"
-                  onChange={e => update({ repo: e.target.value, gated: false, sizeGB: 0 })} />
+                  onChange={e => update({ repo: e.target.value, gated: false, sizeGB: 0, revision: "main",
+                    inputs: plugin?.id === "llama-cpp" ? { ...inputs, filename: "", quant: "auto" } : inputs })} />
               </label>
               <label>分支或版本（revision）<input value={draft.revision} placeholder="main" onChange={e => update({ revision: e.target.value })} /></label>
               <label>模型直链<input type="url" value={String(inputs.model_url ?? "")} placeholder="https://…" onChange={e => changeInput("model_url", e.target.value)} /></label>
