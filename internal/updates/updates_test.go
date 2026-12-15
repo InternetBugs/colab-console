@@ -1,6 +1,7 @@
 package updates
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -18,7 +19,7 @@ func (body releaseTransport) RoundTrip(*http.Request) (*http.Response, error) {
 
 func TestConfirmedRequest(t *testing.T) {
 	t.Setenv("CC_UPDATE_DIR", "")
-	h := Handler(t.TempDir(), "1.9.0").(*handler)
+	h := Handler(context.Background(), t.TempDir(), "1.9.0").(*handler)
 	for _, dir := range []string{"state", "requests"} {
 		if err := os.MkdirAll(filepath.Join(h.root, dir), 0o700); err != nil {
 			t.Fatal(err)

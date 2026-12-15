@@ -3,6 +3,7 @@
 package updates
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -55,7 +56,7 @@ type handler struct {
 }
 
 // Handler is mounted at both /api/updates and /api/updates/ by the admin mux.
-func Handler(dir string, version string) http.Handler {
+func Handler(ctx context.Context, dir string, version string) http.Handler {
 	root := os.Getenv("CC_UPDATE_DIR")
 	if root == "" {
 		root = filepath.Join(dir, "updates")
@@ -75,8 +76,12 @@ func Handler(dir string, version string) http.Handler {
 			ticker := time.NewTicker(6 * time.Hour)
 			defer ticker.Stop()
 			for {
-				h.check()
-				<-ticker.C
+				h.check(ctx)
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+				}
 			}
 		}()
 	}
@@ -98,8 +103,12 @@ func newer(candidate, current string) bool {
 	return false
 }
 
-func (h *handler) fetch() string {
-	response, err := h.client.Get(latestURL)
+func (h *handler) fetch(ctx context.Context) string {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, latestURL, nil)
+	if err != nil {
+		return ""
+	}
+	response, err := h.client.Do(req)
 	if err != nil {
 		return ""
 	}
@@ -117,7 +126,7 @@ func (h *handler) fetch() string {
 	return release.Tag
 }
 
-func (h *handler) check() {
+func (h *handler) check(ctx context.Context) {
 	h.mu.Lock()
 	if h.checking || time.Since(h.checkedAt) < 30*time.Second {
 		h.mu.Unlock()
@@ -126,7 +135,7 @@ func (h *handler) check() {
 	h.checking = true
 	h.mu.Unlock()
 
-	latest := h.fetch()
+	latest := h.fetch(ctx)
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.checking = false
@@ -234,7 +243,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if action == "check" {
-		h.check()
+		h.check(r.Context())
 	}
 	if action == "" || action == "check" {
 		h.mu.Lock()

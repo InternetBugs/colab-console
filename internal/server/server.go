@@ -75,7 +75,7 @@ func Open(opts Options) (*StudioApp, error) {
 	mountAPIRoutes(mux, b)
 	app.mountConsole(mux, opts, accessPolicy.admin != nil, port)
 	mux.Handle("/api/drive/", b.DriveHandler())
-	updater := updates.Handler(b.Host.DataDir, opts.Version)
+	updater := updates.Handler(ctx, b.Host.DataDir, opts.Version)
 	mux.Handle("/api/updates", updater)
 	mux.Handle("/api/updates/", updater)
 	mux.Handle("/api/inference/", http.StripPrefix("/api/inference", http.HandlerFunc(app.inference)))
@@ -123,6 +123,7 @@ func Open(opts Options) (*StudioApp, error) {
 
 func (a *StudioApp) Dispose() {
 	a.cancel()
+	a.images.Close()
 	a.workers.Wait()
 	a.Backend.Dispose()
 	a.db.Close()

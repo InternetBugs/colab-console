@@ -49,6 +49,7 @@ type Service struct {
 	mu            sync.Mutex
 	jobs          map[string]*task
 	queue         []*task
+	closed        bool
 	running       int
 	concurrency   int
 	retentionDays int
@@ -65,6 +66,24 @@ func New(dir string, resolve func(alias string) (Target, error), busy func(sessi
 	}
 	s.restore()
 	return s
+}
+
+// Close cancels queued work and lets running tasks finish remote cleanup
+// before the backend, SSH connections and statistics store are closed.
+func (s *Service) Close() {
+	s.mu.Lock()
+	s.closed = true
+	var pending []chan struct{}
+	for _, t := range s.jobs {
+		if t.active() {
+			pending = append(pending, t.done)
+			s.cancelLocked(t)
+		}
+	}
+	s.mu.Unlock()
+	for _, done := range pending {
+		<-done
+	}
 }
 
 // SetLimits applies to queued and future work. A zero retention period disables expiry.
@@ -111,6 +130,9 @@ func (s *Service) enqueue(params parameters, data []byte, redact bool) (*task, i
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return nil, http.StatusServiceUnavailable, errors.New("图片服务正在关闭")
+	}
 	s.pruneLocked()
 	if len(s.queue) >= 100 {
 		return nil, http.StatusTooManyRequests, errors.New("图片队列已满，请稍后再试")

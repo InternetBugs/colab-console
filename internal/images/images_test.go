@@ -194,6 +194,18 @@ func TestQueueCancel(t *testing.T) {
 	if strings.Count(rec.Body.String(), `"status":"canceled"`) != 2 || submitted.Load() != 1 || interrupted.Load() != 1 || active.Load() != 0 {
 		t.Fatalf("incorrect cancellation: %s", rec.Body)
 	}
+	submit()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("job did not restart")
+	}
+	submit()
+	s.Close()
+	if submitted.Load() != 2 || interrupted.Load() != 2 || active.Load() != 0 {
+		t.Fatal("shutdown did not cancel pending work")
+	}
+	invoke(t, s, "POST", "jobs", `{"prompt":"test"}`, 503)
 }
 
 func TestValidationAndExpiry(t *testing.T) {
