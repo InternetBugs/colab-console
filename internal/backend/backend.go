@@ -141,6 +141,8 @@ type RealBackend struct {
 	// protects snapshots and is never held across a CLI call.
 	lifecycleMu sync.Mutex
 	deployMu    sync.Mutex
+	driveMu     sync.Mutex
+	driveLogin  *driveLogin
 	runtimes    map[string]*runtimeRecord
 	registryErr error
 
@@ -1242,6 +1244,11 @@ func (b *RealBackend) useAccount(accountID string) (types.AppStateSnapshot, erro
 func (b *RealBackend) RemoveAccount(accountID string) (types.AppStateSnapshot, error) {
 	b.lifecycleMu.Lock()
 	defer b.lifecycleMu.Unlock()
+	b.driveMu.Lock()
+	defer b.driveMu.Unlock()
+	if b.driveLogin != nil && b.driveLogin.accountID == accountID {
+		b.driveLogin = nil
+	}
 	stored := settings.LoadStoredAccounts(b.Host.DataDir)
 	known := make([]string, len(stored.Accounts))
 	for i, a := range stored.Accounts {
