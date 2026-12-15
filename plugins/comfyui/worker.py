@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Colab Studio ComfyUI plugin worker."""
 
+import atexit
+from contextlib import contextmanager
 import json
 import os
 import shlex
@@ -79,15 +81,58 @@ def gpu_info():
         return None, 0
 
 
-def on_sigterm(*_):
-    p = _server[0]
-    if p is not None and p.poll() is None:
+# Each plugin is shipped as a single standalone script.
+PID_FILE = "/content/.colab-console-model.pid"
+
+
+@contextmanager
+def pid_lock():
+    with open(PID_FILE + ".lock", "a") as lock:
+        if os.name == "posix":
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def publish_server(process):
+    _server[0] = process
+    tmp = PID_FILE + ".%d" % process.pid
+    with open(tmp, "w") as handle:
+        handle.write(str(process.pid) + "\n")
+    with pid_lock():
+        os.replace(tmp, PID_FILE)
+
+
+def stop_server():
+    process = _server[0]
+    if process is None:
+        return
+    if process.poll() is None:
         try:
-            os.killpg(p.pid, signal.SIGTERM)
-        except OSError:
+            os.killpg(process.pid, signal.SIGTERM)
+            process.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+        except ProcessLookupError:
             pass
+    with pid_lock():
+        try:
+            with open(PID_FILE) as handle:
+                owner = handle.read().strip()
+            if owner == str(process.pid):
+                os.unlink(PID_FILE)
+        except FileNotFoundError:
+            pass
+    _server[0] = None
+
+
+atexit.register(stop_server)
+
+
+def on_sigterm(*_):
     status("failed", message="stopped")
-    os._exit(143)
+    sys.exit(143)
 
 
 def main():
@@ -123,7 +168,7 @@ def main():
         status("running", "models", "no checkpoint URL provided, skipping download", progress=0.6)
 
     status("running", "serve", "starting ComfyUI on port %d" % PORT, progress=0.8)
-    env = {k: v for k, v in os.environ.items() if not k.startswith("PLUGIN_")}
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PLUGIN_") or k == "PLUGIN_RUN_ID"}
     env["LD_LIBRARY_PATH"] = "%s:%s" % (NVIDIA_LIB, env.get("LD_LIBRARY_PATH", ""))
 
     cmd = [sys.executable, os.path.join(COMFY_DIR, "main.py"), "--listen", "127.0.0.1", "--port", str(PORT)]
@@ -131,7 +176,7 @@ def main():
     srv_log = open(os.path.join(RUN_DIR, "comfyui.log"), "w")
     p = subprocess.Popen(cmd, cwd=COMFY_DIR, env=env, stdout=srv_log, stderr=subprocess.STDOUT,
                          stdin=subprocess.DEVNULL, start_new_session=True)
-    _server[0] = p
+    publish_server(p)
 
     deadline = time.time() + 180
     while time.time() < deadline:

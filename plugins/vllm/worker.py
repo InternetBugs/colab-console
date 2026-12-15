@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Colab Studio vLLM plugin worker."""
 
+import atexit
+from contextlib import contextmanager
 import json
 import os
 import shlex
@@ -111,15 +113,58 @@ def http_json(url, data=None, timeout=30, headers=None):
         return json.loads(raw) if raw.strip() else {}
 
 
-def on_sigterm(*_):
-    p = _server[0]
-    if p is not None and p.poll() is None:
+# Each plugin is shipped as a single standalone script.
+PID_FILE = "/content/.colab-console-model.pid"
+
+
+@contextmanager
+def pid_lock():
+    with open(PID_FILE + ".lock", "a") as lock:
+        if os.name == "posix":
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def publish_server(process):
+    _server[0] = process
+    tmp = PID_FILE + ".%d" % process.pid
+    with open(tmp, "w") as handle:
+        handle.write(str(process.pid) + "\n")
+    with pid_lock():
+        os.replace(tmp, PID_FILE)
+
+
+def stop_server():
+    process = _server[0]
+    if process is None:
+        return
+    if process.poll() is None:
         try:
-            os.killpg(p.pid, signal.SIGTERM)
-        except OSError:
+            os.killpg(process.pid, signal.SIGTERM)
+            process.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+        except ProcessLookupError:
             pass
+    with pid_lock():
+        try:
+            with open(PID_FILE) as handle:
+                owner = handle.read().strip()
+            if owner == str(process.pid):
+                os.unlink(PID_FILE)
+        except FileNotFoundError:
+            pass
+    _server[0] = None
+
+
+atexit.register(stop_server)
+
+
+def on_sigterm(*_):
     status("failed", message="stopped")
-    os._exit(143)
+    sys.exit(143)
 
 
 def main():
@@ -146,7 +191,7 @@ def main():
         else:
             subprocess.run([sys.executable, "-m", "pip", "install", "-q", "vllm"], check=True)
 
-    env = {k: v for k, v in os.environ.items() if not k.startswith("PLUGIN_")}
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PLUGIN_") or k == "PLUGIN_RUN_ID"}
     env["LD_LIBRARY_PATH"] = "%s:%s" % (NVIDIA_LIB, env.get("LD_LIBRARY_PATH", ""))
     if HF_TOKEN:
         env["HF_TOKEN"] = HF_TOKEN
@@ -170,7 +215,7 @@ def main():
     srv_log = open(os.path.join(RUN_DIR, "vllm.log"), "w")
     p = subprocess.Popen(cmd, env=env, stdout=srv_log, stderr=subprocess.STDOUT,
                          stdin=subprocess.DEVNULL, start_new_session=True)
-    _server[0] = p
+    publish_server(p)
 
     deadline = time.time() + 1200
     while time.time() < deadline:

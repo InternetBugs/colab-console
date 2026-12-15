@@ -5,6 +5,8 @@ Supports local vector validation via:
     python3 worker.py --fit-self-test tests/data/quant_fit_vectors.json
 """
 
+import atexit
+from contextlib import contextmanager
 import json
 import os
 import re
@@ -496,7 +498,7 @@ def install_llama(result):
 
 def server_env(bindir):
     paths = [bindir, NVIDIA_LIB, os.environ.get("LD_LIBRARY_PATH", "")]
-    env = {k: v for k, v in os.environ.items() if not k.startswith("PLUGIN_")}
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PLUGIN_") or k == "PLUGIN_RUN_ID"}
     env["LD_LIBRARY_PATH"] = ":".join(p for p in paths if p)
     return env
 
@@ -555,7 +557,7 @@ def download(files, total):
             got = max(0, dir_size(MODELS) - start)
             status("running", "download", "%.1f / %.1f GB" % (got / 1e9, total / 1e9), progress=got / total if total else None)
     threading.Thread(target=progress, daemon=True).start()
-    env = {k: v for k, v in os.environ.items() if not k.startswith("PLUGIN_")}
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PLUGIN_") or k == "PLUGIN_RUN_ID"}
     if HF_TOKEN:
         env["HF_TOKEN"] = HF_TOKEN
     try:
@@ -585,14 +587,6 @@ def port_busy(port):
     with socket.socket() as s:
         s.settimeout(1)
         return s.connect_ex(("127.0.0.1", port)) == 0
-
-
-def kill_server():
-    subprocess.run(["pkill", "-x", "llama-server"], check=False)
-    for _ in range(30):
-        if subprocess.run(["pgrep", "-x", "llama-server"], capture_output=True).returncode != 0:
-            return
-        time.sleep(1)
 
 
 def start_server(bindir, model, mm, alias, ctx, kv, mtp):
@@ -627,7 +621,7 @@ def start_server(bindir, model, mm, alias, ctx, kv, mtp):
         stdin=subprocess.DEVNULL,
         start_new_session=True,
     )
-    _server[0] = p
+    publish_server(p)
     return p
 
 
@@ -672,18 +666,58 @@ def default_alias():
     return name.lower()
 
 
-def on_sigterm(*_):
-    p = _server[0]
-    if p is not None and p.poll() is None:
+# Each plugin is shipped as a single standalone script.
+PID_FILE = "/content/.colab-console-model.pid"
+
+
+@contextmanager
+def pid_lock():
+    with open(PID_FILE + ".lock", "a") as lock:
+        if os.name == "posix":
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def publish_server(process):
+    _server[0] = process
+    tmp = PID_FILE + ".%d" % process.pid
+    with open(tmp, "w") as handle:
+        handle.write(str(process.pid) + "\n")
+    with pid_lock():
+        os.replace(tmp, PID_FILE)
+
+
+def stop_server():
+    process = _server[0]
+    if process is None:
+        return
+    if process.poll() is None:
         try:
-            os.killpg(p.pid, signal.SIGTERM)
-        except OSError:
+            os.killpg(process.pid, signal.SIGTERM)
+            process.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+        except ProcessLookupError:
             pass
-    try:
-        status("failed", message="stopped")
-    except OSError:
-        pass
-    os._exit(143)
+    with pid_lock():
+        try:
+            with open(PID_FILE) as handle:
+                owner = handle.read().strip()
+            if owner == str(process.pid):
+                os.unlink(PID_FILE)
+        except FileNotFoundError:
+            pass
+    _server[0] = None
+
+
+atexit.register(stop_server)
+
+
+def on_sigterm(*_):
+    status("failed", message="stopped")
+    sys.exit(143)
 
 
 def monitor():
@@ -817,7 +851,6 @@ def main():
     has_mtp = kv_params(local_meta or gguf)[2]
     mtp_opts = ([True, False] if has_mtp else [False]) if MTP == "auto" else [MTP == "on"]
 
-    kill_server()
     if port_busy(PORT):
         fail("port %d is already in use on the VM; choose another port" % PORT)
 
@@ -830,7 +863,7 @@ def main():
                 ok = True
                 break
             print("start failed: %s" % log_tail(), flush=True)
-            kill_server()
+            stop_server()
         if ok:
             break
     if not ok:
