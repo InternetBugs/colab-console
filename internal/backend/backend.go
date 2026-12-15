@@ -1495,9 +1495,25 @@ except Exception:
     pass
 print("` + markerJSON + `" + json.dumps({"gpu": name, "vram_mib": mem}))
 `)
-		probeRes, err := b.cli.ExecPython(baseName, probeCode, cfgPath, oauthPath, nil, 30)
-		if err != nil {
-			return types.SessionInfo{}, err
+		probeRes, probeErr := b.cli.ExecPython(baseName, probeCode, cfgPath, oauthPath, nil, 30)
+		// Only the read-only hardware check is safe to replay after losing the reply.
+		var cliErr *cli.ColabCliError
+		if errors.As(probeErr, &cliErr) && cliErr.Kind == cli.ErrConnectionLost {
+			if err := checkCancelled(); err != nil {
+				return created, err
+			}
+			if configuredEndpoint(cfgPath, baseName) != endpoint {
+				return created, errors.New("实例地址已改变，已中止硬件检查")
+			}
+			if run != nil {
+				if err := b.preparationStep(run, "连接中断，正在重新连接原实例并检查硬件"); err != nil {
+					return created, err
+				}
+			}
+			probeRes, probeErr = b.cli.ExecPython(baseName, probeCode, cfgPath, oauthPath, nil, 30)
+		}
+		if probeErr != nil {
+			return created, fmt.Errorf("检查实例硬件失败，%w", probeErr)
 		}
 		line, ok := firstMarkerLine(probeRes.Stdout)
 		if !ok || json.Unmarshal([]byte(line), &gpu) != nil {

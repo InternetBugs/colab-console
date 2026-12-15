@@ -26,6 +26,7 @@ type simulatedColab struct {
 	events        []string
 	fail          string
 	allocating    chan struct{}
+	probe         func() error
 	launch        chan struct{}
 	resume        chan struct{}
 	count         int
@@ -98,6 +99,11 @@ func (f *simulatedColab) ExecPython(name, code, _, _ string, env map[string]stri
 	case strings.Contains(code, "vram_mib"):
 		if f.fail == "probe" {
 			return host.CommandResult{}, errors.New("probe")
+		}
+		if f.probe != nil {
+			if err := f.probe(); err != nil {
+				return host.CommandResult{}, err
+			}
 		}
 		body = `{"gpu":"A100","vram_mib":40960}`
 	case strings.Contains(code, "watchdog.py"):
@@ -303,6 +309,64 @@ func TestRetryAfterAllocationFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitForRun(t, b, run.RunID, "ready")
+}
+
+func TestHardwareProbeConnectionLoss(t *testing.T) {
+	const trace = "runtime.py:305\nRuntimeError: Connection was lost.\n\n[colab-studio] command timed out after 1m0s"
+	for _, tc := range []struct {
+		scenario string
+		probes   int
+		state    string
+		events   string
+	}{
+		{"reconnect", 2, "ready", "new vm-1,launch"},
+		{"disconnected", 2, "failed", "new vm-1,release vm-1"},
+		{"cancel", 1, "cancelled", "new vm-1,release vm-1"},
+		{"rebound", 1, "failed", "new vm-1,release vm-1"},
+	} {
+		t.Run(tc.scenario, func(t *testing.T) {
+			f := newSimulation()
+			b := simulator(t, t.TempDir(), f)
+			probes := 0
+			f.probe = func() error {
+				probes++
+				switch tc.scenario {
+				case "reconnect":
+					if probes == 2 {
+						return nil
+					}
+				case "cancel":
+					if _, err := b.CancelDeployment(b.GetStateSnapshot().Runs[0].RunID); err != nil {
+						t.Fatal(err)
+					}
+				case "rebound":
+					for _, session := range f.config {
+						session["endpoint"] = "foreign"
+					}
+					if err := settings.WriteJSONAtomic(b.sessionConfigFor(f.account), f.config); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return cli.ClassifyCliFailure("", trace, 124)
+			}
+			run, err := b.StartRun(types.RunStartRequest{PluginID: "llama-cpp", Inputs: map[string]any{"repo": "test/model"}})
+			if (err != nil) != (tc.state == "failed") {
+				t.Fatalf("expected %s, got error %v", tc.state, err)
+			}
+			if tc.state == "ready" {
+				waitForRun(t, b, run.RunID, "ready")
+			} else if len(f.assignments) != 0 {
+				t.Fatal("allocated instance was not released")
+			}
+			task := b.GetStateSnapshot().Runs[0]
+			if task.State != tc.state || probes != tc.probes || strings.Join(f.events, ",") != tc.events {
+				t.Fatalf("state=%s probes=%d events=%v", task.State, probes, f.events)
+			}
+			if tc.scenario == "disconnected" && (!strings.Contains(task.Message, "连接中断") || strings.Contains(task.Message, "RuntimeError")) {
+				t.Fatalf("unexpected failure message: %s", task.Message)
+			}
+		})
+	}
 }
 
 func TestCancelDeploymentDuringAllocation(t *testing.T) {
