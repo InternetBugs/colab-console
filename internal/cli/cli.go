@@ -282,11 +282,6 @@ func (c *Client) ExecPythonContext(ctx context.Context, sessionName string, code
 }
 
 func (c *Client) RunAccountHelper(op string, args []string, stdin string, out any) error {
-	if op == "drive" {
-		if err := c.host.EnsureDriveAPI(); err != nil {
-			return err
-		}
-	}
 	py := c.host.ResolveColabPython()
 	if py == "" {
 		return &ColabCliError{
@@ -314,9 +309,6 @@ func (c *Client) RunAccountHelper(op string, args []string, stdin string, out an
 		}
 	}
 	if markerLine == "" {
-		if op == "drive" {
-			return fmt.Errorf("Drive 助手未返回结果，请刷新后重试")
-		}
 		detail := strings.TrimSpace(res.Stderr)
 		if detail == "" {
 			detail = strings.TrimSpace(res.Stdout)
