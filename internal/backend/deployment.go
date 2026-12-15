@@ -99,23 +99,103 @@ func matchesHardware(session types.SessionInfo, spec types.ProvisionSpec) bool {
 		(!spec.HighMem || session.Shape == types.ShapeHighRAM) && session.VramTotalMib >= spec.MinVramMib
 }
 
-func (b *RealBackend) sessionForRun(req types.RunStartRequest, spec types.ProvisionSpec) (types.SessionInfo, bool, error) {
+var errDeploymentCancelled = errors.New("部署已取消")
+
+// Preparation holds lifecycleMu while the CLI works. Use mu for cancellation
+// so the request can be acknowledged before a remote allocation finishes.
+func (b *RealBackend) preparationStep(run *types.PluginRun, message string) error {
+	b.mu.Lock()
+	if run.State == "cancelling" {
+		b.mu.Unlock()
+		return errDeploymentCancelled
+	}
+	run.Message = message
+	run.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	b.mu.Unlock()
+	b.emitState()
+	return nil
+}
+
+func (b *RealBackend) prepareSession(run *types.PluginRun, req types.RunStartRequest, spec types.ProvisionSpec, inputs map[string]any, needsSource bool) (types.SessionInfo, error) {
+	sess, created, err := b.sessionForRun(run, req, spec)
+	if err != nil {
+		return sess, err
+	}
+	rec := b.runtimes[runtimeKey(sess.AccountID, sess.Endpoint)]
+	if rec != nil && rec.AwaitDrive {
+		created = true
+		rec.AwaitDrive = false
+	}
+	b.mu.Lock()
+	run.SessionName = sess.Name
+	run.AutoCreatedSession = created
+	b.mu.Unlock()
+	if needsSource || inputs["drive_cache"] == true {
+		if err = b.preparationStep(run, "正在挂载 Google Drive"); err == nil {
+			err = b.EnsureDrive(sess.Name)
+			if err != nil && req.FallbackDownload && !needsSource {
+				inputs["drive_cache"] = false
+				b.mu.Lock()
+				run.Inputs["drive_cache"] = false
+				b.mu.Unlock()
+				err = nil
+			}
+		}
+	}
+
+	// Hand cancellation over to the normal worker stop path atomically.
+	b.mu.Lock()
+	if run.State == "cancelling" {
+		err = errDeploymentCancelled
+	} else if err == nil {
+		run.State = "starting"
+		run.Message = "正在向 Colab 实例下发运行脚本"
+		run.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	}
+	b.mu.Unlock()
+	if err != nil {
+		if created && rec != nil {
+			if errors.Is(err, driveRequired) {
+				rec.AwaitDrive = true
+				if saveErr := b.saveRuntimes(); saveErr == nil {
+					return sess, fmt.Errorf("实例 %s 正在等待 Drive 授权，仍在计费。%w", sess.Name, err)
+				} else {
+					err = errors.Join(err, saveErr)
+				}
+			}
+			if releaseErr := b.releaseRuntime(sess.AccountID, sess.Endpoint, "部署准备中止"); releaseErr != nil {
+				err = errors.Join(err, releaseErr)
+			}
+		}
+		return sess, err
+	}
+	if rec != nil {
+		rec.CurrentRun = run.RunID
+		if created {
+			rec.DeployingRun = run.RunID
+		}
+		if err := b.saveRuntimes(); err != nil {
+			rec.CurrentRun = ""
+			if created {
+				err = errors.Join(err, b.releaseRuntime(sess.AccountID, sess.Endpoint, "部署记录写入失败"))
+			}
+			return sess, err
+		}
+	}
+	return sess, nil
+}
+
+func (b *RealBackend) sessionForRun(run *types.PluginRun, req types.RunStartRequest, spec types.ProvisionSpec) (types.SessionInfo, bool, error) {
 	var empty types.SessionInfo
-	if err := b.checkDeployment(); err != nil {
-		return empty, false, err
-	}
 	snap := b.GetStateSnapshot()
-	if spec.AccountID == "" && snap.ActiveAccountID != nil {
-		spec.AccountID = *snap.ActiveAccountID
-	}
-	if spec.AccountID == "" {
-		return empty, false, errors.New("请先选择账号")
-	}
 	if snap.ActiveAccountID == nil || *snap.ActiveAccountID != spec.AccountID {
 		for _, run := range snap.Runs {
 			if liveRun(run.State) {
 				return empty, false, errors.New("切换账号部署前请先停止当前模型")
 			}
+		}
+		if err := b.preparationStep(run, "正在切换部署账号"); err != nil {
+			return empty, false, err
 		}
 		if _, err := b.useAccount(spec.AccountID); err != nil {
 			return empty, false, err
@@ -182,14 +262,17 @@ func (b *RealBackend) sessionForRun(req types.RunStartRequest, spec types.Provis
 	if req.SessionName != "" && target.Endpoint == "" {
 		return empty, false, fmt.Errorf("未找到会话 %q", req.SessionName)
 	}
-	for _, run := range snap.Runs {
-		if run.State != "ready" {
+	for _, previous := range snap.Runs {
+		if previous.State != "ready" {
 			continue
 		}
-		if run.AccountID != spec.AccountID {
+		if previous.AccountID != spec.AccountID {
 			return empty, false, errors.New("请先在原账号停止模型")
 		}
-		if err := b.stopModel(run); err != nil {
+		if err := b.preparationStep(run, "正在停止原模型"); err != nil {
+			return empty, false, err
+		}
+		if err := b.stopModel(previous); err != nil {
 			return empty, false, err
 		}
 	}
@@ -199,6 +282,9 @@ func (b *RealBackend) sessionForRun(req types.RunStartRequest, spec types.Provis
 		}
 		// A worker may have died and left detached model children behind.
 		previous := types.PluginRun{RunID: rec.CurrentRun, SessionName: rec.Name, AccountID: rec.AccountID}
+		if err := b.preparationStep(run, "正在清理原模型进程"); err != nil {
+			return empty, false, err
+		}
 		if err := b.stopModel(previous); err != nil {
 			return empty, false, err
 		}
@@ -210,11 +296,17 @@ func (b *RealBackend) sessionForRun(req types.RunStartRequest, spec types.Provis
 		return target, false, nil
 	}
 	if replace.Endpoint != "" {
+		if err := b.preparationStep(run, "正在更换实例"); err != nil {
+			return empty, false, err
+		}
 		if err := b.releaseRuntime(replace.AccountID, replace.Endpoint, "更换硬件"); err != nil {
 			return empty, false, err
 		}
 	}
-	created, err := b.provisionSession(spec)
+	if err := b.preparationStep(run, fmt.Sprintf("正在申请 %s 实例", spec.Accelerator)); err != nil {
+		return empty, false, err
+	}
+	created, err := b.provisionSession(spec, run)
 	return created, err == nil, err
 }
 
@@ -299,7 +391,11 @@ func (b *RealBackend) stopModel(run types.PluginRun) error {
 	}
 	b.mu.Lock()
 	if current := b.runs[run.RunID]; current != nil && liveRun(current.State) {
-		b.finishRunLocked(current, "cancelled", "模型已停止")
+		message := "模型已停止"
+		if current.State != "ready" {
+			message = "部署已取消，已保留原实例"
+		}
+		b.finishRunLocked(current, "cancelled", message)
 	}
 	b.mu.Unlock()
 	for _, rec := range b.runtimes {

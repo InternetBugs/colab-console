@@ -1323,10 +1323,10 @@ func (b *RealBackend) ProvisionSession(spec types.ProvisionSpec) (types.SessionI
 	if err := b.checkDeployment(); err != nil {
 		return types.SessionInfo{}, err
 	}
-	return b.provisionSession(spec)
+	return b.provisionSession(spec, nil)
 }
 
-func (b *RealBackend) provisionSession(spec types.ProvisionSpec) (created types.SessionInfo, err error) {
+func (b *RealBackend) provisionSession(spec types.ProvisionSpec, run *types.PluginRun) (created types.SessionInfo, err error) {
 	if b.registryErr != nil {
 		return created, b.registryErr
 	}
@@ -1376,10 +1376,16 @@ func (b *RealBackend) provisionSession(spec types.ProvisionSpec) (created types.
 		b.mu.Unlock()
 	}()
 
-	isCancelled := func() bool {
+	checkCancelled := func() error {
 		b.mu.RLock()
 		defer b.mu.RUnlock()
-		return cancelled
+		if run != nil && (cancelled || run.State == "cancelling") {
+			return errDeploymentCancelled
+		}
+		if cancelled {
+			return errors.New("用户已取消创建会话")
+		}
+		return nil
 	}
 
 	maxAttempts := spec.MaxAttempts
@@ -1415,7 +1421,13 @@ func (b *RealBackend) provisionSession(spec types.ProvisionSpec) (created types.
 	var allocated *runtimeRecord
 	defer func() {
 		if err != nil && allocated != nil {
-			err = errors.Join(err, b.releaseRuntime(allocated.AccountID, allocated.Endpoint, "创建实例失败"))
+			reason := "创建实例失败"
+			if errors.Is(err, errDeploymentCancelled) {
+				reason = "取消部署"
+			}
+			if releaseErr := b.releaseRuntime(allocated.AccountID, allocated.Endpoint, reason); releaseErr != nil {
+				err = errors.Join(err, releaseErr)
+			}
 		}
 	}()
 	var gpu struct {
@@ -1423,8 +1435,8 @@ func (b *RealBackend) provisionSession(spec types.ProvisionSpec) (created types.
 		VramMib int    `json:"vram_mib"`
 	}
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		if isCancelled() {
-			return created, errors.New("用户已取消创建会话")
+		if err := checkCancelled(); err != nil {
+			return created, err
 		}
 		if configuredEndpoint(cfgPath, baseName) != "" {
 			return created, fmt.Errorf("会话 %q 已被占用", baseName)
@@ -1451,8 +1463,13 @@ func (b *RealBackend) provisionSession(spec types.ProvisionSpec) (created types.
 		if newErr != nil {
 			return created, newErr
 		}
-		if isCancelled() {
-			return created, errors.New("用户已取消创建会话")
+		if err := checkCancelled(); err != nil {
+			return created, err
+		}
+		if run != nil {
+			if err := b.preparationStep(run, "正在检查实例硬件"); err != nil {
+				return created, err
+			}
 		}
 		probeCode := strings.TrimSpace(`
 import json, subprocess
@@ -1490,6 +1507,9 @@ print("` + markerJSON + `" + json.dumps({"gpu": name, "vram_mib": mem}))
 		}
 	}
 
+	if err := checkCancelled(); err != nil {
+		return created, err
+	}
 	autoStop := spec.AutoStopMinutes
 	if autoStop == 0 {
 		autoStop = defAutoStop
@@ -1503,8 +1523,8 @@ print("` + markerJSON + `" + json.dumps({"gpu": name, "vram_mib": mem}))
 		return types.SessionInfo{}, err
 	}
 
-	if isCancelled() {
-		return created, errors.New("用户已取消创建会话")
+	if err := checkCancelled(); err != nil {
+		return created, err
 	}
 	b.syncSessionsFromAccounts()
 	b.mu.Lock()
@@ -1523,8 +1543,8 @@ print("` + markerJSON + `" + json.dumps({"gpu": name, "vram_mib": mem}))
 	if created.Endpoint == "" {
 		return created, fmt.Errorf("会话 %s 创建后未在列表中出现", baseName)
 	}
-	if isCancelled() {
-		return types.SessionInfo{}, errors.New("用户已取消创建会话")
+	if err := checkCancelled(); err != nil {
+		return types.SessionInfo{}, err
 	}
 	if trialBudget > 0 {
 		b.refreshUsage()
@@ -2161,6 +2181,7 @@ func (b *RealBackend) StartRun(req types.RunStartRequest) (types.PluginRun, erro
 	defIdleStop := b.settings.DefaultIdleStopMinutes
 	defAutoForward := b.settings.AutoForwardPorts
 	oauthPath := b.settings.OAuthClientPath
+	activeID := b.activeAccountID
 	b.mu.RUnlock()
 
 	spec := types.ProvisionSpec{
@@ -2198,51 +2219,64 @@ func (b *RealBackend) StartRun(req types.RunStartRequest) (types.PluginRun, erro
 			spec.IdleStopMinutes = *req.Provision.IdleStopMinutes
 		}
 	}
-	sess, autoCreatedSession, err := b.sessionForRun(req, spec)
+	if err := b.checkDeployment(); err != nil {
+		return types.PluginRun{}, err
+	}
+	if spec.AccountID == "" && activeID != nil {
+		spec.AccountID = *activeID
+	}
+	if spec.AccountID == "" {
+		return types.PluginRun{}, errors.New("请先选择账号")
+	}
+	nonSecretInputs := make(map[string]any)
+	secretValues := make([]string, 0)
+	for _, field := range manifest.Inputs {
+		value, ok := validated[field.ID]
+		if !ok {
+			continue
+		}
+		if field.Type == "secret" {
+			secretValues = append(secretValues, fmt.Sprint(value))
+		} else {
+			nonSecretInputs[field.ID] = value
+		}
+	}
+	runID := "run-" + randHex(4)
+	nowISO := time.Now().UTC().Format(time.RFC3339Nano)
+	runObj := &types.PluginRun{
+		RunID:       runID,
+		PluginID:    manifest.ID,
+		PluginName:  manifest.Name,
+		SessionName: req.SessionName,
+		AccountID:   spec.AccountID,
+		State:       "preparing",
+		Message:     "正在检查可用实例",
+		Inputs:      nonSecretInputs,
+		StartedAt:   nowISO,
+		UpdatedAt:   nowISO,
+	}
+	b.mu.Lock()
+	b.runs[runID] = runObj
+	b.mu.Unlock()
+	b.emitState()
+
+	sess, err := b.prepareSession(runObj, req, spec, validated, needsSource)
 	if err != nil {
+		state := "failed"
+		// A cancellation joined with a release error still needs attention.
+		if err == errDeploymentCancelled {
+			state = "cancelled"
+		}
+		b.mu.Lock()
+		b.finishRunLocked(runObj, state, redactText(err.Error(), secretValues))
+		b.mu.Unlock()
+		b.emitState()
+		if state == "cancelled" {
+			return b.snapshotRun(runID), nil
+		}
 		return types.PluginRun{}, err
 	}
 	sessionName := sess.Name
-	rec := b.runtimes[runtimeKey(sess.AccountID, sess.Endpoint)]
-	if rec != nil && rec.AwaitDrive {
-		autoCreatedSession = true
-		rec.AwaitDrive = false
-	}
-	if needsSource || validated["drive_cache"] == true {
-		err = b.EnsureDrive(sessionName)
-		if err != nil && req.FallbackDownload && !needsSource {
-			validated["drive_cache"] = false
-			err = nil
-		}
-	}
-	if err != nil {
-		if autoCreatedSession && rec != nil {
-			if errors.Is(err, driveRequired) {
-				rec.AwaitDrive = true
-				if saveErr := b.saveRuntimes(); saveErr == nil {
-					return types.PluginRun{}, fmt.Errorf("实例 %s 正在等待 Drive 授权，仍在计费。%w", sessionName, err)
-				} else {
-					err = errors.Join(err, saveErr)
-				}
-			}
-			err = errors.Join(err, b.releaseRuntime(sess.AccountID, sess.Endpoint, "准备 Drive 失败"))
-		}
-		return types.PluginRun{}, err
-	}
-	runID := "run-" + randHex(4)
-	if rec != nil {
-		rec.CurrentRun = runID
-		if autoCreatedSession {
-			rec.DeployingRun = runID
-		}
-		if err := b.saveRuntimes(); err != nil {
-			rec.CurrentRun = ""
-			if autoCreatedSession {
-				err = errors.Join(err, b.releaseRuntime(sess.AccountID, sess.Endpoint, "部署记录写入失败"))
-			}
-			return types.PluginRun{}, err
-		}
-	}
 	runDir := "/root/.colab-studio/runs/" + runID
 	scriptB64 := base64.StdEncoding.EncodeToString([]byte(manifest.ScriptContent))
 
@@ -2277,14 +2311,6 @@ func (b *RealBackend) StartRun(req types.RunStartRequest) (types.PluginRun, erro
 		})
 	}
 
-	secretIDs := make(map[string]bool)
-	for _, inp := range manifest.Inputs {
-		if inp.Type == "secret" {
-			secretIDs[inp.ID] = true
-		}
-	}
-
-	nonSecretInputs := make(map[string]any)
 	envVars := map[string]string{
 		"PLUGIN_ID":          manifest.ID,
 		"PLUGIN_RUN_ID":      runID,
@@ -2292,8 +2318,6 @@ func (b *RealBackend) StartRun(req types.RunStartRequest) (types.PluginRun, erro
 		"PLUGIN_STATUS_FILE": runDir + "/status.json",
 		"PLUGIN_HEARTBEAT":   "/root/.colab-studio/heartbeat",
 	}
-	secretValues := make([]string, 0)
-
 	for k, v := range validated {
 		envKey := "PLUGIN_INPUT_" + strings.ReplaceAll(strings.ToUpper(k), "-", "_")
 		if bv, isBool := v.(bool); isBool {
@@ -2304,11 +2328,6 @@ func (b *RealBackend) StartRun(req types.RunStartRequest) (types.PluginRun, erro
 			}
 		} else {
 			envVars[envKey] = fmt.Sprint(v)
-		}
-		if secretIDs[k] {
-			secretValues = append(secretValues, fmt.Sprint(v))
-		} else {
-			nonSecretInputs[k] = v
 		}
 	}
 
@@ -2321,7 +2340,6 @@ func (b *RealBackend) StartRun(req types.RunStartRequest) (types.PluginRun, erro
 		}
 	}
 
-	nowISO := time.Now().UTC().Format(time.RFC3339Nano)
 	firstStage := "detect"
 	if len(manifest.Stages) > 0 {
 		firstStage = manifest.Stages[0].ID
@@ -2336,31 +2354,13 @@ func (b *RealBackend) StartRun(req types.RunStartRequest) (types.PluginRun, erro
 		"inputs":             nonSecretInputs,
 		"endpoints":          endpoints,
 		"startedAt":          nowISO,
-		"autoCreatedSession": autoCreatedSession,
-	}
-
-	runObj := &types.PluginRun{
-		RunID:              runID,
-		PluginID:           manifest.ID,
-		PluginName:         manifest.Name,
-		SessionName:        sessionName,
-		AccountID:          sess.AccountID,
-		State:              "starting",
-		Stage:              firstStage,
-		Progress:           nil,
-		Message:            "正在向 Colab VM 下发运行脚本...",
-		Outputs:            make(map[string]any),
-		Logs:               make([]string, 0),
-		Inputs:             nonSecretInputs,
-		Endpoints:          endpoints,
-		StartedAt:          nowISO,
-		UpdatedAt:          nowISO,
-		AutoCreatedSession: autoCreatedSession,
+		"autoCreatedSession": runObj.AutoCreatedSession,
 	}
 
 	b.mu.Lock()
+	runObj.Stage = firstStage
+	runObj.Endpoints = endpoints
 	b.runSecrets[runID] = secretValues
-	b.runs[runID] = runObj
 	b.runLogOffsets[runID] = 0
 	b.mu.Unlock()
 	b.emitState()
@@ -2668,6 +2668,27 @@ print(%q + json.dumps({"status": st, "alive": alive, "log": log_chunk, "offset":
 }
 
 func (b *RealBackend) CancelRun(runID string) (types.AppStateSnapshot, error) {
+	return b.cancelRun(runID, false)
+}
+
+// CancelDeployment prevents a stale cancel button from stopping a model that
+// became ready while the user was confirming the action.
+func (b *RealBackend) CancelDeployment(runID string) (types.AppStateSnapshot, error) {
+	return b.cancelRun(runID, true)
+}
+
+func (b *RealBackend) cancelRun(runID string, deploymentOnly bool) (types.AppStateSnapshot, error) {
+	b.mu.Lock()
+	if run := b.runs[runID]; run != nil && (run.State == "preparing" || run.State == "cancelling") {
+		run.State = "cancelling"
+		run.Message = "正在取消部署，等待当前操作结束"
+		run.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+		b.mu.Unlock()
+		b.emitState()
+		return b.GetStateSnapshot(), nil
+	}
+	b.mu.Unlock()
+
 	b.lifecycleMu.Lock()
 	defer b.lifecycleMu.Unlock()
 	run := b.snapshotRun(runID)
@@ -2676,6 +2697,9 @@ func (b *RealBackend) CancelRun(runID string) (types.AppStateSnapshot, error) {
 	}
 	if !liveRun(run.State) {
 		return b.GetStateSnapshot(), nil
+	}
+	if deploymentOnly && run.State == "ready" {
+		return b.GetStateSnapshot(), errors.New("部署已完成，请在运行实例中停止模型")
 	}
 	if run.AutoCreatedSession && run.State != "ready" {
 		for _, s := range b.GetStateSnapshot().Sessions {

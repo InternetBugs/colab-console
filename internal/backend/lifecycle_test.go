@@ -25,6 +25,7 @@ type simulatedColab struct {
 	assignments   []map[string]string
 	events        []string
 	fail          string
+	allocating    chan struct{}
 	launch        chan struct{}
 	resume        chan struct{}
 	count         int
@@ -79,6 +80,10 @@ func (f *simulatedColab) NewSession(name string, acc types.Accelerator, _ bool, 
 	f.events = append(f.events, "new "+ep)
 	f.config[name] = map[string]string{"name": name, "endpoint": ep}
 	f.assignments = append(f.assignments, map[string]string{"endpoint": ep, "accelerator": string(acc)})
+	if f.allocating != nil {
+		close(f.allocating)
+		<-f.resume
+	}
 	return settings.WriteJSONAtomic(path, f.config)
 }
 func (f *simulatedColab) StopSession(string, string, string) error {
@@ -112,6 +117,8 @@ func (f *simulatedColab) ExecPython(name, code, _, _ string, env map[string]stri
 		body = `{"status":{"state":"ready"},"alive":true}`
 		if f.fail == "poll" {
 			body = `{"status":{"state":"failed"},"alive":false}`
+		} else if f.fail == "pending" {
+			body = `{"status":{"state":"running","stage":"download","progress":0.5},"alive":true}`
 		}
 	case strings.Contains(code, "cannot verify model PID"):
 		f.events = append(f.events, "stop")
@@ -265,6 +272,101 @@ func TestLifecycleConcurrentDeployment(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitForRun(t, b, f.runID, "ready")
+}
+
+func TestCancelDeploymentDuringAllocation(t *testing.T) {
+	f := newSimulation()
+	f.allocating = make(chan struct{})
+	f.resume = make(chan struct{})
+	b := simulator(t, t.TempDir(), f)
+	req := types.RunStartRequest{PluginID: "llama-cpp", Inputs: map[string]any{"repo": "test/model", "api_key": "private-key"}}
+	done := make(chan error, 1)
+	go func() {
+		_, err := b.StartRun(req)
+		done <- err
+	}()
+	select {
+	case <-f.allocating:
+	case err := <-done:
+		t.Fatalf("deployment ended before allocation: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("allocation timed out")
+	}
+	runs := b.GetStateSnapshot().Runs
+	if len(runs) != 1 || runs[0].State != "preparing" || runs[0].Inputs["repo"] != "test/model" || runs[0].Inputs["api_key"] != nil {
+		close(f.resume)
+		t.Fatal("expected a visible deployment with only public inputs")
+	}
+	id := runs[0].RunID
+	cancelled := make(chan error, 1)
+	go func() {
+		_, err := b.CancelDeployment(id)
+		cancelled <- err
+	}()
+	select {
+	case err := <-cancelled:
+		if err != nil || b.snapshotRun(id).State != "cancelling" {
+			t.Errorf("cancel: %v, state: %s", err, b.snapshotRun(id).State)
+		}
+	case <-time.After(3 * time.Second):
+		t.Error("cancel blocked on allocation")
+	}
+	close(f.resume)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if b.snapshotRun(id).State != "cancelled" || len(f.assignments) != 0 || strings.Join(f.events, ",") != "new vm-1,release vm-1" {
+		t.Fatalf("unexpected state %s, events %v", b.snapshotRun(id).State, f.events)
+	}
+}
+
+func TestCancelDeploymentDuringDownload(t *testing.T) {
+	for _, reuse := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reuse=%t", reuse), func(t *testing.T) {
+			f := newSimulation()
+			f.fail = "pending"
+			b := simulator(t, t.TempDir(), f)
+			req := types.RunStartRequest{PluginID: "llama-cpp", Inputs: map[string]any{"repo": "test/model"}}
+			want := "new vm-1,launch,release vm-1"
+			if reuse {
+				s, err := b.ProvisionSession(types.ProvisionSpec{Accelerator: types.AcceleratorA100})
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.SessionName = s.Name
+				want = "new vm-1,launch,stop"
+			}
+			run, err := b.StartRun(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			waitForRun(t, b, run.RunID, "running")
+			for range 2 {
+				if _, err := b.CancelDeployment(run.RunID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if b.snapshotRun(run.RunID).State != "cancelled" || strings.Join(f.events, ",") != want {
+				t.Fatalf("unexpected state %s, events %v", b.snapshotRun(run.RunID).State, f.events)
+			}
+		})
+	}
+}
+
+func TestCancelDeploymentAfterReady(t *testing.T) {
+	f := newSimulation()
+	b := simulator(t, t.TempDir(), f)
+	run, err := b.StartRun(types.RunStartRequest{PluginID: "llama-cpp", Inputs: map[string]any{"repo": "test/model"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForRun(t, b, run.RunID, "ready")
+	if _, err := b.CancelDeployment(run.RunID); err == nil || b.snapshotRun(run.RunID).State != "ready" {
+		t.Fatal("a late cancellation must leave the ready model running")
+	}
+	if _, err := b.CancelRun(run.RunID); err != nil || b.snapshotRun(run.RunID).State != "cancelled" {
+		t.Fatalf("explicit stop failed: %v", err)
+	}
 }
 
 func TestLifecycleRollback(t *testing.T) {

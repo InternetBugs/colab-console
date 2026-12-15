@@ -419,7 +419,11 @@ func mountAPIRoutes(mux *http.ServeMux, b *backend.RealBackend) {
 
 	mux.HandleFunc("POST /api/runs/{runId}/cancel", func(w http.ResponseWriter, r *http.Request) {
 		runID, _ := url.PathUnescape(r.PathValue("runId"))
-		snap, err := b.CancelRun(runID)
+		cancel := b.CancelRun
+		if r.URL.Query().Get("deploymentOnly") == "true" {
+			cancel = b.CancelDeployment
+		}
+		snap, err := cancel(runID)
 		if err != nil {
 			jsonErr(w, http.StatusBadRequest, err)
 			return

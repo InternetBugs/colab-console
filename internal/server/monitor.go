@@ -75,8 +75,15 @@ func (a *StudioApp) observe(ctx context.Context, events backend.StateListener) {
 			for _, run := range snap.Runs {
 				a.record(run, sessions[run.SessionName])
 				state := map[string]string{"ready": "模型已就绪", "failed": "部署失败", "lost": "实例连接丢失", "cancelled": "模型已停止", "stopped": "模型已停止"}[run.State]
+				if run.State == "cancelled" && run.Message != "" {
+					state = run.Message
+				}
 				if state != "" {
-					notify(run.RunID+run.State, state+" · "+modelName(run)+" · "+run.SessionName)
+					message := state + " · " + modelName(run)
+					if run.SessionName != "" {
+						message += " · " + run.SessionName
+					}
+					notify(run.RunID+run.State, message)
 				}
 			}
 			previous = current
