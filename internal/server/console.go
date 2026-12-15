@@ -29,11 +29,37 @@ func (a *StudioApp) config() preferences {
 }
 
 func (a *StudioApp) apply(p preferences) {
-	a.configMu.Lock()
 	a.preferences = p
-	a.configMu.Unlock()
 	a.queue.resize(p.Concurrency)
 	a.images.SetLimits(p.Concurrency, p.RetentionDays)
+}
+
+// Strip manifest-declared secrets before validation and persistence. A
+// deployment can pass them to the worker once, without saving them in SQLite.
+func (a *StudioApp) templateSecrets(t catalog.Template) (map[string]any, error) {
+	for _, plugin := range a.Backend.ListPlugins() {
+		if plugin.ID != t.PluginID {
+			continue
+		}
+		secrets := make(map[string]any)
+		for _, field := range plugin.Inputs {
+			if field.Type != "secret" {
+				continue
+			}
+			if value, ok := t.Inputs[field.ID]; ok {
+				delete(t.Inputs, field.ID)
+				if value == "" {
+					continue
+				}
+				if _, ok := value.(string); !ok {
+					return nil, errors.New("插件密钥需要文本格式")
+				}
+				secrets[field.ID] = value
+			}
+		}
+		return secrets, nil
+	}
+	return nil, fmt.Errorf("未找到插件 %q", t.PluginID)
 }
 
 func (a *StudioApp) mountConsole(mux *http.ServeMux, opts Options, access bool, port int) {
@@ -70,6 +96,8 @@ func (a *StudioApp) mountConsole(mux *http.ServeMux, opts Options, access bool, 
 			(p.Transport != "auto" && p.Transport != "ssh" && p.Transport != "task") {
 			return nil, errors.New("请检查并发数、图片保存天数和传输方式")
 		}
+		a.configMu.Lock()
+		defer a.configMu.Unlock()
 		if err := db.Put("settings", "preferences", p); err != nil {
 			return nil, err
 		}
@@ -120,6 +148,9 @@ func (a *StudioApp) mountConsole(mux *http.ServeMux, opts Options, access bool, 
 		}
 		t.ID = r.PathValue("id")
 		t.Builtin = false
+		if _, err := a.templateSecrets(t); err != nil {
+			return nil, err
+		}
 		if err := t.Validate(); err != nil {
 			return nil, err
 		}
@@ -163,6 +194,13 @@ func (a *StudioApp) deploy(r *http.Request) (any, error) {
 		return nil, err
 	}
 	t := body.Template
+	secrets, err := a.templateSecrets(t)
+	if err != nil {
+		return nil, err
+	}
+	if (t.PluginID == "llama-cpp" || t.PluginID == "vllm") && secrets["api_key"] != nil {
+		return nil, errors.New("请在「API 密钥」页为网关创建密钥")
+	}
 	if err := t.Validate(); err != nil {
 		return nil, err
 	}
@@ -183,6 +221,9 @@ func (a *StudioApp) deploy(r *http.Request) (any, error) {
 	}
 	if len(t.EditWorkflow) > 0 && string(t.EditWorkflow) != "null" {
 		t.Inputs["edit_workflow_json"] = string(t.EditWorkflow)
+	}
+	for key, value := range secrets {
+		t.Inputs[key] = value
 	}
 	forward := a.config().Transport != "task"
 	attempts := 1

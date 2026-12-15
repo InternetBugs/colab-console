@@ -120,7 +120,7 @@ type SearchResult struct {
 func setCommonHeaders(req *http.Request, hfToken string) {
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "colab-studio/0.1.0")
-	if hfToken != "" {
+	if hfToken != "" && req.URL.Scheme == "https" && req.URL.Host == "huggingface.co" {
 		req.Header.Set("Authorization", "Bearer "+hfToken)
 	}
 }

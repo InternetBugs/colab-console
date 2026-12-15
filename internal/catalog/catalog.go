@@ -134,25 +134,61 @@ var hfRepo = regexp.MustCompile(`^[\w.-]+/[\w.-]+$`)
 // Use the Hub's auth check before allocating a billable VM. A public
 // model card alone does not establish read access to gated weights.
 func (t Template) CheckAccess(ctx context.Context, token string) error {
-	if !t.Gated || t.Inputs["drive_source"] != "" && t.Inputs["drive_source"] != nil {
+	if !t.Gated {
 		return nil
 	}
-	if token == "" || !hfRepo.MatchString(t.Repo) {
-		return errors.New("请先在 Hugging Face 接受模型条款，并在账号页保存读取令牌")
+	// A direct source replaces the first model only. ComfyUI can still
+	// need gated encoders, VAEs and LoRAs from other repositories.
+	direct := false
+	for _, key := range []string{"drive_source", "model_url", "checkpoint_url"} {
+		value, _ := t.Inputs[key].(string)
+		direct = direct || strings.TrimSpace(value) != ""
 	}
+	repos := make(map[string]bool)
+	for _, key := range []string{"models_json", "loras_json"} {
+		raw, _ := t.Inputs[key].(string)
+		var files []struct {
+			Repo  string `json:"repo"`
+			URL   string `json:"model_url"`
+			Drive string `json:"drive_source"`
+		}
+		if raw != "" && (json.Unmarshal([]byte(raw), &files) != nil || files == nil) {
+			return fmt.Errorf("%s 需要 JSON 数组", key)
+		}
+		if key == "models_json" && len(files) == 0 && !direct {
+			repos[t.Repo] = true
+		}
+		for i, file := range files {
+			if file.URL != "" || file.Drive != "" || direct && key == "models_json" && i == 0 {
+				continue
+			}
+			repo := file.Repo
+			if repo == "" {
+				repo = t.Repo
+			}
+			repos[repo] = true
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
 	client := http.Client{Timeout: 12 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	req, err := http.NewRequestWithContext(ctx, "GET", "https://huggingface.co/api/models/"+t.Repo+"/auth-check", nil)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	res, err := client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer res.Body.Close()
-	if res.StatusCode != 200 {
-		return fmt.Errorf("请核对 %s 下载权限和 Hugging Face 令牌 (HTTP %d)", t.Repo, res.StatusCode)
+	for repo := range repos {
+		if token == "" || !hfRepo.MatchString(repo) {
+			return errors.New("请核对仓库名称，在 Hugging Face 接受模型条款，并在账号页保存读取令牌")
+		}
+		req, err := http.NewRequestWithContext(ctx, "GET", "https://huggingface.co/api/models/"+repo+"/auth-check", nil)
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		res, err := client.Do(req)
+		if err != nil {
+			return err
+		}
+		res.Body.Close()
+		if res.StatusCode != 200 {
+			return fmt.Errorf("请核对 %s 下载权限和 Hugging Face 令牌 (HTTP %d)", repo, res.StatusCode)
+		}
 	}
 	return nil
 }
