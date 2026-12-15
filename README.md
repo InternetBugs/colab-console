@@ -1,143 +1,53 @@
-# Colab Studio
+# Colab Console
 
-English | [中文说明](README_ZH.md)
+个人使用的中文 Colab 控制台。服务器运行 Go 网关、内嵌网页和 Google Colab CLI，模型在你手动选择的 Colab 实例里运行。可以在网页里切换账号、查看 CU 余额、启动模型、对话、生成图片和释放实例。
 
-Single-binary **Go + Embedded React Console + Local MCP Server** for orchestrating Google Colab GPUs, guarding Compute Units (CU), managing multiple accounts, forwarding local SSH / Cloudflare public tunnels, and deploying GGUF / vLLM / Ollama / ComfyUI workloads in one click.
+## 首次使用
 
-## Highlights
+1. 在 Linux 服务器安装 Docker Compose 版，或直接运行 Linux 二进制。准备好访问域名、Cloudflare Access 应用和允许登录的个人邮箱。安装、反代、数据目录和回滚步骤见[部署说明](deploy/README.md)。
+2. 在「设置」查看 Colab CLI 和 SSH 密钥状态，按需生成 SSH 密钥。打开「账号管理」，点击添加账号，用自己的 Google 账号授权，再将授权码填回控制台。
+3. 查看账号可用的 GPU、余额和费率。在「设置」核对闲置时间与预算。进入「模型市场」，选择模板，确认模型来源、GPU 和账号，点击「开始部署」。
+4. 在「运行实例」查看下载和加载进度。就绪后打开「对话」或「图片工作台」。用完在实例页释放 GPU，关闭网页后实例仍可能继续计费。
 
-- **Single Go Binary (Zero Runtime Assets Needed)**: Built in Go (`1.23+`) with the production Vite + React 19 + Tailwind CSS v4 frontend (`internal/webui/dist`), built-in TOML plugins (`plugins/`), and VM Python helpers (`assets/`) embedded directly via Go `embed.FS`. Only `github.com/BurntSushi/toml` is used outside the Go standard library.
-- **Multi-Account Isolation & Quota Dashboard**: Safely manages multiple Google Colab accounts via your OS keyring + isolated per-account `sessions.json`, monitors Compute Unit (CU) balance & hourly burn rate, and auto-detects eligible GPU/TPU specs via Google Colab's REST API (`colaboratory.googleapis.com/v1beta`) with seamless CLI fallback.
-- **Cost-Guard Protection (Prevent Runaway Billing)**:
-  - **Min-VRAM Filtering (`min_vram_mib`)**: Automatically releases mismatched allocations (e.g., 40 GB vs 80 GB A100) and retries before starting workloads.
-  - **Detached VM Watchdog (`assets/watchdog.py`)**: Enforces both max-runtime (`defaultAutoStopMinutes`) and idle-timeout (`defaultIdleStopMinutes`) shutdown on the Colab VM itself so billing stops even if your laptop sleeps or loses network.
-  - **Orphan `[?]` Runtime Detector**: Surfaces externally started runtimes consuming CU and lets you unassign them cleanly.
-  - **Spend Cap & Floor Alerts**: Alerts immediately when remaining CU drops below `balanceFloorCu` or session cost exceeds `spendCapCu`.
-- **Automatic GGUF Quantisation & Hybrid KV-Cache Estimator**:
-  - Reads remote GGUF binary headers over HTTP `Range` requests (`0..2 MiB`, via system proxy or `hf-mirror.com` fallback).
-  - Understands hybrid linear/full attention architectures (`full_attention_interval`), per-layer KV arrays, multi-token prediction (`mtp` / `nextn_predict_layers`), `mmproj` vision projectors, shard files, and `-draft-` exclusions.
-  - Precomputes exact fit matrices across `T4 (15 GB)`, `L4 (22.5 GB)`, `A100 (40 GB)`, and `A100 (80 GB)`.
-- **One-Click Declarative Plugins (`plugin.toml`)**:
-  - `llama-cpp`: Prebuilt CUDA `llama-server` with dynamic GGUF auto-quant selection, `mmproj` multimodal support, and MTP speculative decoding.
-  - `ollama`: Run Ollama with `hf.co/<owner>/<repo>:<quant>` or official tags.
-  - `vllm`: High-throughput Hugging Face safetensors / AWQ / GPTQ / FP8 serving.
-  - `comfyui`: Automated ComfyUI + Manager deployment on Colab GPUs.
-  - Supports custom user plugins under `<dataDir>/plugins/`.
-- **Resilient Tunneling & Built-in Playground**:
-  - Single-flight OpenSSH `-L` local port forwarding (`ProxyCommand` via `colab ssh --proxy-mode`) with automatic `HTTP 429` slot-reap retry, optional `trycloudflare.com` quick tunnels, streaming reverse proxy (`/api/runs/<id>/proxy/*`), and restart-resilient VM reattachment.
-- **Local Streamable HTTP MCP Server (`/mcp`)**: Exposes `colab_get_overview`, `colab_provision_session`, `colab_stop_session`, `colab_execute_code`, and `colab_deploy_model` for AI coding agents and IDEs.
+## 模型与额度
 
----
+- 语言模型模板包括 Gemma 4 12B、Qwen3.8 27B 和 Qwen4 35B A3B 的两种量化。Qwen4 模板使用分片和磁盘延迟加载。网页显示整套文件的下载量，显存按驻留权重和上下文估算。
+- 图片模板包括 FLUX 3 Image Klein、Qwen-Image-2.1-Turbo 和 Ideogram 4.6 Dev。部分仓库需要先接受授权条款，并在「账号管理」保存有读取权限的 Hugging Face 令牌。实际显存峰值和可用 GPU 取决于当次分配。
+- 可以复制模板后编辑仓库、版本、文件、启动参数或 ComfyUI 工作流。图片工作流使用 API 格式的 JSON，参数映射填写 `节点编号.输入名`。自定义插件和节点会运行代码，请使用可信来源。
+- 默认把权重下载到当前实例。选择 Drive 缓存后，按提示授权该实例所属的 Google 账号。权重存入 `MyDrive/ColabStudio/models/`，手动导出的图片存入 `MyDrive/ColabStudio/outputs/`。
+- 一次运行一个模型。切换时优先复用兼容实例。调用推理接口只会使用已经就绪的模型。默认闲置 30 分钟后自动释放，运行两小时、单次消耗 20 CU、余额降至 30 CU 时提醒。可在设置中配置 Telegram 和 Webhook。
+- 新实例默认预算 **10 CU**，填 `0` 关闭这项限制。申请时固定预算，按账号余额下降和费率累计两者中的较大值估算。其他会话也可能影响余额，轮询和停机需要时间，实际扣费可能超出预算。请以 Google 的用量记录为准。
 
-## Architecture
+## 私人访问
 
-```text
-+-------------------------------------------------------------------+
-|  colab-studio (Single Go Binary)                                  |
-|  +-- cmd/colab-studio/main.go        HTTP daemon & signal handler |
-|  +-- internal/webui/   (embed.FS)    React 19 + Vite + Tailwind   |
-|  +-- internal/server/                REST / SSE / Reverse Proxy   |
-|  |                                   + Streamable HTTP /mcp       |
-|  +-- internal/backend/               Multi-account orchestrator,  |
-|  |                                   SSH tunnel manager, reattach |
-|  +-- internal/quant/ & hf/           Binary GGUF parser & VRAM fit|
-|  +-- internal/plugins/               TOML manifest validator      |
-|  +-- internal/proxy/                 Env + macOS scutil proxy     |
-|  +-- plugins/ & assets/ (embed.FS)   Bundled workers + watchdog   |
-+-------------------------------------------------------------------+
-        |                                       |
-        | OS Keyring / Colab REST API           | SSH Tunnel / Exec
-        v                                       v
-  google-colab-cli (local Python)        Google Colab GPU Runtime
-```
+| 入口 | 默认监听地址 | 验证方式 |
+| --- | --- | --- |
+| 管理网页 | `127.0.0.1:4780` | 管理应用的 Access JWT 和指定邮箱 |
+| 模型 API | `127.0.0.1:4781` | 控制台签发的 Bearer 密钥 |
+| ComfyUI | `127.0.0.1:4782` | 独立应用的 Access JWT 和指定邮箱 |
 
----
+直接在本机使用时可留空全部 Access 变量。此时管理网页和 ComfyUI 仅接受直接的回环访问。MCP 默认关闭。远程使用时请配置 HTTPS 反代，保留原始 Host 和 WebSocket 升级头。请遵守 [Colab 使用限制](https://research.google.com/colaboratory/faq.html)，仅供本人交互计算。
 
-## Prerequisites
-
-1. **Go `1.23+`** (only required when building from source or installing via `go install`).
-2. **`google-colab-cli`** (`colab` CLI installed in your PATH, e.g. via `uv tool install google-colab-cli`), signed in once or managed via the UI Accounts page.
-3. **OpenSSH (`ssh`)** and an SSH public key (`~/.ssh/id_ed25519.pub` or `~/.ssh/id_ecdsa.pub`, can also be generated from the UI Settings page).
-4. **Node.js + `pnpm`** *(only needed if modifying files in `web/` — prebuilt static assets are already committed in `internal/webui/dist/`)*.
-
----
-
-## Quick Start
-
-### Option 1: Install directly with Go
+网页对话与图片工作台可直接使用。需要在其他客户端调用时，在「API 密钥」页创建对应权限的密钥，将其保存到本地环境变量 `CC_KEY`。把 `CC_API` 设为模型 API 的源地址。
 
 ```bash
-go install github.com/echohuhu/colab-studio/cmd/colab-studio@latest
-colab-studio --port 4780
+export CC_API=http://127.0.0.1:4781
+curl -H "Authorization: Bearer $CC_KEY" "$CC_API/v1/models"
+curl -N "$CC_API/v1/chat/completions" \
+  -H "Authorization: Bearer $CC_KEY" -H 'Content-Type: application/json' \
+  -d '{"stream":true,"messages":[{"role":"user","content":"你好"}]}'
 ```
 
-Then open **http://127.0.0.1:4780**.
+`GET /v1/models` 返回当前就绪模型。聊天支持 SSE，工具调用、图片输入和结构化输出取决于部署的模型与推理引擎。图片接口支持 `POST /v1/images/generations`、`POST /v1/images/edits` 和异步 `POST /v1/images/jobs`。通过 `GET /v1/images/jobs/{id}` 查看进度，`POST /v1/images/jobs/{id}/cancel` 取消任务。
 
-### Option 2: Build from Source
+默认优先使用 SSH 实时连接，连接建立失败时，部分非流式请求可以改用 CLI 任务。流式对话和 ComfyUI 网页需要实时连接。
 
-```bash
-git clone https://github.com/echohuhu/colab-studio.git
-cd colab-studio
-make build
-./colab-studio --port 4780
-```
+## 本地开发
 
-### Frontend Development Mode
+使用 Go 1.26、Node.js 22 和 pnpm 10。运行 Colab 任务还需要 Python、`google-colab-cli` 和 OpenSSH。仓库已包含编译后的网页。修改前端后运行 `make web` 更新嵌入资源，再用 `make dev` 启动服务。开发网页可另开终端运行 `pnpm --dir web dev`。
 
-When hacking on the React UI in `web/`, run the Go backend and Vite dev server together:
+`make linux` 生成 Linux amd64 和 arm64 二进制。正式发布与宿主机升级机制见[部署说明](deploy/README.md)。
 
-```bash
-# Terminal 1: Go API & MCP backend on :4780
-make dev
+## 来源
 
-# Terminal 2: Vite HMR dev server on :5173 (proxies /api and /mcp -> :4780)
-pnpm --dir web install
-pnpm --dir web dev
-```
-
-Rebuild the embedded bundle whenever `web/` changes:
-
-```bash
-make web && make build
-```
-
----
-
-## MCP Integration
-
-Point any MCP client supporting Streamable HTTP (`2025-03-26`) to:
-
-```json
-{
-  "mcpServers": {
-    "colab-studio": {
-      "url": "http://127.0.0.1:4780/mcp"
-    }
-  }
-}
-```
-
-Available MCP tools:
-- `colab_get_overview`: Inspect accounts, CU balances, active sessions, tunnels, and runs.
-- `colab_provision_session`: Allocate a Colab GPU/TPU runtime with min-VRAM retries and watchdog timers.
-- `colab_stop_session`: Immediately terminate a named or orphan `[?]` Colab runtime to stop billing.
-- `colab_execute_code`: Execute Python on an active session via Colab CLI or Hosted MCP.
-- `colab_deploy_model`: Deploy `llama-cpp`, `ollama`, `vllm`, or `comfyui` and auto-forward `127.0.0.1` ports.
-
----
-
-## Testing
-
-```bash
-go vet ./...
-go test -v -race ./...
-```
-
-The test suite verifies:
-- GGUF binary header metadata extraction & quant/KV fit parity against Python `plugins/llama-cpp/worker.py`.
-- TOML plugin manifest validation, security traversal checks, and Python syntax checks (`py_compile`).
-- Full lifecycle integration testing of `RealBackend`, HTTP APIs, MCP JSON-RPC, min-VRAM retries, secret redaction, and VM reattachment against an isolated mock `colab` CLI harness (`tests/fake/colab_shim.py`).
-
-## License
-
-MIT © [echohuhu](LICENSE)
+本项目基于 [echohuhu/colab-studio](https://github.com/echohuhu/colab-studio) 开发，保留上游历史和 [MIT 许可证](LICENSE)。
