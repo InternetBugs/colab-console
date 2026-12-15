@@ -36,7 +36,7 @@ _current_stage = ["detect"]
 _server = [None]
 
 
-def status(state, stage=None, message="", progress=None, outputs=None):
+def status(state, stage=None, message="", progress=None, outputs=None, *, log=True):
     if stage:
         _current_stage[0] = stage
     doc = {"state": state, "stage": _current_stage[0], "message": message}
@@ -44,7 +44,8 @@ def status(state, stage=None, message="", progress=None, outputs=None):
         doc["progress"] = max(0.0, min(1.0, float(progress)))
     if outputs is not None:
         doc["outputs"] = outputs
-    print("[%s] %s/%s: %s" % (time.strftime("%H:%M:%S"), state, doc["stage"], doc["message"]), flush=True)
+    if log:
+        print("[%s] %s/%s: %s" % (time.strftime("%H:%M:%S"), state, doc["stage"], doc["message"]), flush=True)
     tmp = STATUS_FILE + ".tmp"
     with open(tmp, "w") as fh:
         json.dump(doc, fh)
@@ -226,12 +227,24 @@ def hf_file(repo, revision, name):
                 sha256=(entry.get("lfs") or {}).get("sha256", ""))
 
 
-def file_digest(handle, output=None):
+def file_digest(handle, label, size, output=None):
     digest = hashlib.sha256()
+    transferred = 0
+    next_update = 0
     for block in iter(lambda: handle.read(4 * 1024 * 1024), b""):
         digest.update(block)
         if output is not None:
             output.write(block)
+        transferred += len(block)
+        now = time.monotonic()
+        if now >= next_update or transferred == size:
+            next_update = now + 2
+            scale, unit = (1e9, "GB") if (size or transferred) >= 1e9 else (1e6, "MB")
+            amount = f"{transferred / scale:.2f}"
+            if size:
+                amount += f" / {size / scale:.2f}"
+            status("running", message=f"{label} · {amount} {unit}",
+                   progress=transferred / size if size else None, log=False)
     return digest.hexdigest()
 
 
@@ -243,13 +256,13 @@ def receipt(path):
         return "", ""
 
 
-def write_model(path, reader, expected, size, source):
+def write_model(path, reader, expected, size, source, label):
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + ".%d.part" % os.getpid())
     try:
         with reader() as stream, temporary.open("wb") as output:
             length = getattr(stream, "headers", {}).get("Content-Length")
-            digest = file_digest(stream, output)
+            digest = file_digest(stream, label, size or int(length or 0), output)
         written = temporary.stat().st_size
         if (not written or (size and written != size) or (length and written != int(length))
                 or (expected and digest != expected)):
@@ -268,11 +281,19 @@ def write_model(path, reader, expected, size, source):
         temporary.unlink(missing_ok=True)
 
 
-def stage_file(path, *, url="", drive_source="", cache_name="", size=0, sha256=""):
+def stage_file(path, *, url="", drive_source="", cache_name="", size=0, sha256="", position=""):
     path = Path(path)
+    name = position + path.name
     if drive_source and url:
         raise ValueError("choose a single model source")
     source = hashlib.sha256((drive_source or url).encode()).hexdigest()
+
+    def copy_file(origin, destination, expected, action):
+        def copy():
+            return write_model(destination, lambda: origin.open("rb"), expected,
+                               size or origin.stat().st_size, source, action + name)
+        retry(copy, path.name)
+
     cache = None
     if drive_source:
         cache = drive_path(drive_source)
@@ -281,7 +302,7 @@ def stage_file(path, *, url="", drive_source="", cache_name="", size=0, sha256="
         size = size or cache.stat().st_size
         sha256 = sha256 or receipt(cache)[0]
         if not sha256:
-            retry(lambda: write_model(path, lambda: cache.open("rb"), "", size, source), path.name)
+            copy_file(cache, path, "", "从 Drive 读取 ")
             return path
     elif DRIVE_CACHE:
         cache = drive_path(cache_name or "url/%s/%s" % (source, path.name))
@@ -294,26 +315,35 @@ def stage_file(path, *, url="", drive_source="", cache_name="", size=0, sha256="
                     break
     if sha256 and path.is_file() and (not size or path.stat().st_size == size):
         with path.open("rb") as stream:
-            if file_digest(stream) == sha256:
+            if file_digest(stream, "校验 " + name, path.stat().st_size) == sha256:
                 if cache is None or drive_source:
                     return path
                 if cache.is_file() and cache.stat().st_size == path.stat().st_size:
                     with cache.open("rb") as stream:
-                        if file_digest(stream) == sha256:
+                        if file_digest(stream, "校验 Drive 缓存 " + name, cache.stat().st_size) == sha256:
                             return path
-                retry(lambda: write_model(cache, lambda: path.open("rb"), sha256, size, source), path.name)
+                copy_file(path, cache, sha256, "写入 Drive ")
                 return path
     if cache and cache.is_file() and sha256:
         try:
-            retry(lambda: write_model(path, lambda: cache.open("rb"), sha256, size, source), path.name)
+            copy_file(cache, path, sha256, "从 Drive 读取 ")
             return path
         except ValueError:
             if drive_source:
                 raise
-    digest = retry(lambda: write_model(path, lambda: open_model(url), sha256, size, source), path.name)
+    digest = retry(lambda: write_model(path, lambda: open_model(url), sha256, size, source, "下载 " + name), path.name)
     if cache:
-        retry(lambda: write_model(cache, lambda: path.open("rb"), digest, size, source), path.name)
+        copy_file(path, cache, digest, "写入 Drive ")
     return path
+
+
+def stage_files(stage, files):
+    for index, (path, source) in enumerate(files, 1):
+        position = f"({index}/{len(files)}) " if len(files) > 1 else ""
+        status("running", stage, "准备 " + position + path.name)
+        stage_file(path, position=position, **source)
+        if not source.get("size"):
+            source["size"] = path.stat().st_size
 
 
 # End standalone model transfer.
@@ -448,9 +478,8 @@ def prepare_assets():
     assets.extend(resolve_asset(item, lora=True) for item in array_input("LORAS_JSON"))
     if len(set(path for path, _ in assets)) != len(assets):
         raise ValueError("duplicate model destination")
-    for index, (path, source) in enumerate(assets):
-        status("running", "models", "loading " + path.name, progress=0.35 + 0.4 * index / len(assets))
-        stage_file(path, **source)
+    stage_files("models", assets)
+    status("running", "models", "正在准备工作流")
     restore_workflows()
     return assets[0][0].name if models else None
 

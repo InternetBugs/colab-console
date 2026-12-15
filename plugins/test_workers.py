@@ -27,6 +27,27 @@ class ModelDeploymentTests(unittest.TestCase):
 
         self.assertEqual(block("llama-cpp"), block("comfyui"))
 
+    def test_single_file_reports_bytes_before_completion(self):
+        w = worker("llama-cpp")
+        data = b"GGUF" + bytes(8 * 1024 * 1024 - 4)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "model.gguf")
+            report = Mock()
+            for known_size in (True, False):
+                with self.subTest(known_size=known_size):
+                    stream = io.BytesIO(data)
+                    if known_size:
+                        stream.headers = {"Content-Length": str(len(data))}
+                    w.update(open_model=Mock(return_value=stream), status=report)
+                    report.reset_mock()
+                    source = {"url": "https://example.org/model.gguf"}
+                    w["stage_files"]("download", [(path, source)])
+                    self.assertEqual(source["size"], len(data))
+                    update = report.call_args_list[1].kwargs
+                    self.assertIn("4.19", update["message"])
+                    self.assertEqual(update["progress"], 0.5 if known_size else None)
+                    path.unlink()
+
     @patch("time.sleep")
     def test_retry_restore_and_repair(self, _sleep):
         w = worker("llama-cpp")
@@ -37,7 +58,7 @@ class ModelDeploymentTests(unittest.TestCase):
             root = Path(tmp)
             target = root / "model.gguf"
             fetch = Mock(side_effect=[io.BytesIO(b"GGUF"), io.BytesIO(content), io.BytesIO(content)])
-            w.update(DRIVE_ROOT=root, DRIVE_CACHE=True, open_model=fetch)
+            w.update(DRIVE_ROOT=root, DRIVE_CACHE=True, open_model=fetch, STATUS_FILE=str(root / "status.json"))
             w["stage_file"](target, **source)
             self.assertEqual(fetch.call_count, 2)
             cache = next((root / "ColabStudio/models").rglob("*.gguf"))
