@@ -1,216 +1,250 @@
-import { Save, ShieldCheck, Sliders } from "lucide-react";
-import { useState } from "react";
-import { api, type AppSettings, type AppStateSnapshot } from "../api";
+import { useEffect, useState } from "react";
+import { Check, Save } from "lucide-react";
+import { api, requestJson, type AppStateSnapshot, type EnvironmentReport } from "../api";
+import type { ConsoleInfo, Preferences } from "../console";
 
-interface Props {
+export default function SettingsPage({
+  state,
+  info,
+  reload,
+}: {
   state: AppStateSnapshot;
-  onError: (msg: string) => void;
-}
-
-export function SettingsPage({ state, onError }: Props) {
-  const [form, setForm] = useState<AppSettings>(state.settings);
-  const [saving, setSaving] = useState(false);
-  const [savedToast, setSavedToast] = useState(false);
-
-  const handleSave = async () => {
-    setSaving(true);
+  info: ConsoleInfo;
+  reload: () => Promise<void>;
+}) {
+  const [preferences, setPreferences] = useState(info.preferences);
+  const [settings, setSettings] = useState(state.settings);
+  const [telegram, setTelegram] = useState("");
+  const [webhook, setWebhook] = useState("");
+  const [env, setEnv] = useState<EnvironmentReport>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [message, setMessage] = useState("");
+  useEffect(() => {
+    api
+      .getEnv()
+      .then(setEnv)
+      .catch((e) => setError(e.message));
+  }, []);
+  async function act(fn: () => Promise<string>) {
+    setBusy(true);
+    setError("");
+    setMessage("");
     try {
-      await api.updateSettings(form);
-      setSavedToast(true);
-      setTimeout(() => setSavedToast(false), 1800);
-    } catch (err) {
-      onError(err instanceof Error ? err.message : String(err));
+      setMessage(await fn());
+      setEnv(await api.getEnv());
+    } catch (e) {
+      setError((e as Error).message);
     } finally {
-      setSaving(false);
+      setBusy(false);
     }
-  };
-
+  }
+  async function save() {
+    if (telegram.trim()) {
+      await api.setSecret("telegram_token", telegram.trim());
+      setTelegram("");
+    }
+    if (webhook.trim()) {
+      await api.setSecret("webhook_url", webhook.trim());
+      setWebhook("");
+    }
+    await api.updateSettings(settings);
+    await requestJson("/api/preferences", { method: "PUT", body: JSON.stringify(preferences) });
+    await reload();
+    return "已保存设置";
+  }
+  const limits = [
+    ["defaultIdleStopMinutes", "闲置后释放（分钟）"],
+    ["defaultAutoStopMinutes", "运行时长提醒（分钟）"],
+    ["spendCapCu", "单次消耗提醒（CU）"],
+    ["balanceFloorCu", "低余额提醒（CU）"],
+    ["trialBudgetCu", "新实例试用预算（CU）"],
+  ] as const;
   return (
-    <div className="max-w-3xl space-y-6">
-      <div className="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-5 space-y-5">
-        <div className="flex items-center justify-between border-b border-zinc-800 pb-3">
-          <div className="flex items-center gap-2">
-            <ShieldCheck className="h-5 w-5 text-emerald-400" />
-            <div>
-              <h2 className="text-base font-bold text-zinc-100">
-                成本看门狗与安全限制默认值
-              </h2>
-              <p className="text-xs text-zinc-400">
-                所有新启动的会话都会自动应用以下看门狗保护，即使关闭本软件或电脑休眠，VM 依然会在到期时自动释放。
-              </p>
-            </div>
-          </div>
+    <form
+      className="cc-stack"
+      onSubmit={(e) => {
+        e.preventDefault();
+        void act(save);
+      }}
+    >
+      <section className="cc-panel cc-stack">
+        <h2>实例与预算</h2>
+        <div className="cc-formgrid">
+          {limits.map(([key, title]) => (
+            <label key={key} className="cc-field">
+              {title}
+              <input
+                type="number"
+                min={0}
+                step={key.endsWith("Cu") ? 0.1 : 1}
+                required
+                value={settings[key]}
+                onChange={(e) => setSettings({ ...settings, [key]: Number(e.target.value) })}
+              />
+            </label>
+          ))}
         </div>
-
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-          <div>
-            <label className="mb-1 block text-xs text-zinc-300">
-              默认最长运行时间 (分钟, 0=不限)
-            </label>
+        <p className="cc-muted">
+          填 0
+          可关闭对应规则。试用预算按新实例申请时的账号余额和费率估算，到达预算后尝试释放。用量同步有延迟，同账号其他任务也会影响估算。
+        </p>
+      </section>
+      <section className="cc-panel cc-stack">
+        <h2>推理与存储</h2>
+        <div className="cc-formgrid">
+          <label className="cc-field">
+            请求并发数
             <input
               type="number"
-              value={form.defaultAutoStopMinutes}
-              onChange={(e) =>
-                setForm({
-                  ...form,
-                  defaultAutoStopMinutes: Number(e.target.value),
-                })
-              }
-              className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100"
+              min={1}
+              max={16}
+              required
+              value={preferences.concurrency}
+              onChange={(e) => setPreferences({ ...preferences, concurrency: Number(e.target.value) })}
             />
-          </div>
-          <div>
-            <label className="mb-1 block text-xs text-zinc-300">
-              默认无请求/无 GPU 负载自动停机 (分钟)
-            </label>
+          </label>
+          <label className="cc-field">
+            图片保留天数（0 为长期保存）
             <input
               type="number"
-              value={form.defaultIdleStopMinutes}
-              onChange={(e) =>
-                setForm({
-                  ...form,
-                  defaultIdleStopMinutes: Number(e.target.value),
-                })
-              }
-              className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100"
+              min={0}
+              max={3650}
+              required
+              value={preferences.retentionDays}
+              onChange={(e) => setPreferences({ ...preferences, retentionDays: Number(e.target.value) })}
             />
-          </div>
-          <div>
-            <label className="mb-1 block text-xs text-zinc-300">
-              单会话消费警戒上限 (Compute Units)
-            </label>
-            <input
-              type="number"
-              value={form.spendCapCu}
-              onChange={(e) =>
-                setForm({ ...form, spendCapCu: Number(e.target.value) })
-              }
-              className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100"
-            />
-          </div>
-          <div>
-            <label className="mb-1 block text-xs text-zinc-300">
-              账号剩余算力告警底线 (Compute Units)
-            </label>
-            <input
-              type="number"
-              value={form.balanceFloorCu}
-              onChange={(e) =>
-                setForm({ ...form, balanceFloorCu: Number(e.target.value) })
-              }
-              className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100"
-            />
-          </div>
-        </div>
-      </div>
-
-      <div className="rounded-2xl border border-zinc-800 bg-zinc-900/60 p-5 space-y-5">
-        <div className="flex items-center gap-2 border-b border-zinc-800 pb-3">
-          <Sliders className="h-5 w-5 text-amber-400" />
-          <div>
-            <h2 className="text-base font-bold text-zinc-100">
-              Official Colab API / MCP 传输与网络设置
-            </h2>
-            <p className="text-xs text-zinc-400">
-              支持自动在 Official Colab Hosted MCP (`colaboratory.googleapis.com/mcp`) 与 `colab exec` 之间协同切换，并支持 Hugging Face 镜像自动回退。
-            </p>
-          </div>
-        </div>
-
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-          <div>
-            <label className="mb-1 block text-xs text-zinc-300">
-              远程代码执行传输通道
-            </label>
+          </label>
+          <label className="cc-field">
+            推理传输
             <select
-              value={form.executionTransport}
+              value={preferences.transport}
               onChange={(e) =>
-                setForm({
-                  ...form,
-                  executionTransport: e.target.value as AppSettings["executionTransport"],
-                })
+                setPreferences({ ...preferences, transport: e.target.value as Preferences["transport"] })
               }
-              className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100"
             >
-              <option value="auto">Auto（Official API 就绪时优先 Hosted MCP）</option>
-              <option value="colab-cli">仅使用 google-colab-cli exec</option>
-              <option value="colab-mcp">强制使用 Official Hosted MCP</option>
+              <option value="auto">优先实时连接，CLI 任务备用</option>
+              <option value="ssh">SSH 实时连接</option>
+              <option value="task">CLI 任务</option>
             </select>
-          </div>
-
-          <div>
-            <label className="mb-1 block text-xs text-zinc-300">
-              本机检索 Hugging Face 源站偏好
-            </label>
+          </label>
+          <label className="cc-field">
+            模型下载源
             <select
-              value={form.hfEndpoint}
+              value={settings.hfEndpoint}
               onChange={(e) =>
-                setForm({
-                  ...form,
-                  hfEndpoint: e.target.value as AppSettings["hfEndpoint"],
-                })
+                setSettings({ ...settings, hfEndpoint: e.target.value as typeof settings.hfEndpoint })
               }
-              className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100"
             >
-              <option value="auto">Auto（主站超时 5s 自动切 hf-mirror.com）</option>
-              <option value="huggingface">仅 huggingface.co</option>
-              <option value="hf-mirror">优先 hf-mirror.com 国内镜像</option>
+              <option value="auto">自动</option>
+              <option value="huggingface">Hugging Face</option>
+              <option value="hf-mirror">HF Mirror</option>
             </select>
-          </div>
-
-          <div className="sm:col-span-2">
-            <label className="mb-1 block text-xs text-zinc-300">
-              网络代理 (auto 自动读取系统代理 · none 强制直连 · 或填写 http://127.0.0.1:端口)
-            </label>
-            <input
-              value={form.proxyUrl}
-              onChange={(e) => setForm({ ...form, proxyUrl: e.target.value })}
-              placeholder="auto"
-              className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-100"
-            />
-          </div>
-
-          <div className="sm:col-span-2">
-            <label className="mb-1 block text-xs text-zinc-300">
-              自定义 GCP OAuth Client JSON 路径（可选，用于启用自己项目的 Colab API 配额）
-            </label>
-            <input
-              value={form.oauthClientPath}
-              onChange={(e) =>
-                setForm({ ...form, oauthClientPath: e.target.value })
-              }
-              placeholder="~/.colab-cli-oauth-config.json（留空使用 CLI 默认配置）"
-              className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-100"
-            />
-          </div>
-
-          <label className="inline-flex items-center gap-2 text-xs text-zinc-300 sm:col-span-2">
-            <input
-              type="checkbox"
-              checked={form.autoForwardPorts}
-              onChange={(e) =>
-                setForm({ ...form, autoForwardPorts: e.target.checked })
-              }
-              className="accent-amber-500"
-            />
-            模型或插件部署就绪后，自动建立 127.0.0.1 SSH 本地端口转发
           </label>
         </div>
-
-        <div className="flex items-center justify-end gap-3 pt-2">
-          {savedToast && (
-            <span className="text-xs text-emerald-400">设置已保存 ✓</span>
-          )}
-          <button
-            onClick={() => void handleSave()}
-            disabled={saving}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-amber-500 px-5 py-2 text-xs font-semibold text-zinc-950 hover:bg-amber-400 disabled:opacity-50"
-          >
-            <Save className="h-4 w-4" />
-            {saving ? "保存中..." : "保存设置"}
-          </button>
+      </section>
+      <section className="cc-panel cc-stack">
+        <h2>通知</h2>
+        <p className="cc-muted">站内提醒始终开启。清空聊天 ID 可停用 Telegram，密钥留空会沿用已保存的值。</p>
+        <div className="cc-formgrid">
+          <label className="cc-field">
+            Telegram 聊天 ID
+            <input
+              value={preferences.telegramChat}
+              onChange={(e) => setPreferences({ ...preferences, telegramChat: e.target.value.trim() })}
+            />
+          </label>
+          <label className="cc-field">
+            Bot Token
+            <input
+              type="password"
+              autoComplete="new-password"
+              value={telegram}
+              onChange={(e) => setTelegram(e.target.value)}
+            />
+          </label>
+          <label className="cc-field">
+            Webhook 地址
+            <input
+              type="password"
+              pattern="https://.+"
+              placeholder="https://…"
+              autoComplete="new-password"
+              value={webhook}
+              onChange={(e) => setWebhook(e.target.value)}
+            />
+          </label>
+          <label className="cc-actions">
+            <input
+              type="checkbox"
+              checked={preferences.webhook}
+              onChange={(e) => setPreferences({ ...preferences, webhook: e.target.checked })}
+            />
+            开启 Webhook
+          </label>
         </div>
+      </section>
+      <section className="cc-panel cc-stack">
+        <h2>服务器环境</h2>
+        <div className="cc-details">
+          <p>
+            Colab CLI<strong>{env?.colabVersion || (env?.colabFound ? "已安装" : "待检查")}</strong>
+          </p>
+          <p>
+            SSH 密钥<strong>{env?.sshKeyFound ? "已配置" : "待配置"}</strong>
+          </p>
+          <p>
+            访问方式<strong>{info.access ? "Cloudflare Access" : "仅本机"}</strong>
+          </p>
+          <p>
+            本机 MCP<strong>{info.mcp ? env?.localMcpUrl : "已关闭"}</strong>
+          </p>
+        </div>
+        <div className="cc-actions">
+          {env && !env.colabFound && (
+            <button
+              className="cc-btn"
+              disabled={busy}
+              type="button"
+              onClick={() =>
+                act(async () => {
+                  const res = await api.installCli();
+                  return res.ok ? "安装成功" : res.logs.join("\n");
+                })
+              }
+            >
+              安装 Colab CLI
+            </button>
+          )}
+          {env && !env.sshKeyFound && (
+            <button
+              className="cc-btn"
+              disabled={busy}
+              type="button"
+              onClick={() => act(async () => (await api.generateSshKey()).message)}
+            >
+              生成 SSH 密钥
+            </button>
+          )}
+        </div>
+      </section>
+      <div className="cc-actions cc-save">
+        <button className="cc-btn primary" disabled={busy}>
+          <Save />
+          保存设置
+        </button>
+        {message && (
+          <span className="cc-actions">
+            <Check size={16} />
+            {message}
+          </span>
+        )}
+        {error && (
+          <p className="cc-error" role="alert">
+            {error}
+          </p>
+        )}
       </div>
-    </div>
+    </form>
   );
 }
