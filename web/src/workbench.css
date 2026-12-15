@@ -197,3 +197,87 @@ html.dark .workbench {
   .workbench .wb-editor-body { flex: 1; }
   .workbench .wb-editor :is(header, footer, .wb-editor-body) { padding: 12px 15px; }
 }
+
+.workbench .wb-room {
+  display: flex;
+  flex-direction: column;
+  height: max(455px, calc(100dvh - 170px));
+  overflow: hidden;
+}
+.workbench .wb-chat-head { padding: 13px 16px; border-bottom: 1px solid var(--line); }
+.workbench .wb-chat-head button { padding-inline: 10px; }
+.workbench .wb-model { color: var(--wb-green); flex: 1 1 180px; }
+.workbench .wb-model strong { color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.workbench .wb-room > .wb-notice, .workbench .wb-retry { margin: 9px 14px 0; }
+.workbench .wb-conversation, .workbench .wb-main { display: flex; position: relative; flex: 1; min-height: 0; min-width: 0; }
+.workbench .wb-main { flex-direction: column; }
+.workbench .wb-log { flex: 1; min-height: 0; padding: 22px 5%; overflow-y: auto; overscroll-behavior: contain; }
+.workbench .wb-welcome {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  text-align: center;
+  gap: 7px;
+  min-height: 100%;
+}
+.workbench .wb-welcome svg { margin-bottom: 6px; color: var(--wb-green); stroke-width: 1.6; }
+.workbench .wb-turn { display: flex; max-width: 850px; margin: auto; gap: 10px; align-items: start; line-height: 1.78; }
+.workbench .wb-turn + .wb-turn { margin-top: 24px; }
+.workbench .wb-turn .wb-glyph { flex: none; width: 31px; height: 31px; border-radius: 8px; }
+.workbench .wb-bubble { min-width: 0; padding: 3px 0; }
+.workbench .wb-bubble img { display: block; max-width: 100%; max-height: 185px; border-radius: 7px; margin-bottom: 7px; }
+.workbench .wb-bubble p { white-space: pre-wrap; }
+.workbench .wb-bubble details { color: var(--muted); margin-bottom: 7px; }
+.workbench .wb-bubble details p { border-left: 2px solid var(--line); padding-left: 12px; }
+.workbench :is(.wb-user, .wb-tool) { justify-content: flex-end; }
+.workbench :is(.wb-user, .wb-tool) .wb-bubble { max-width: 83%; padding: 11px 16px; background: var(--wb-tint); border-radius: 12px 12px 3px; }
+.workbench .wb-call { margin: 6px 0; padding: 9px 12px; background: var(--canvas); border-radius: 7px; font-size: 13px; }
+.workbench .wb-call pre { margin-top: 5px; }
+.workbench .wb-compose {
+  width: min(91%, 850px);
+  margin: 10px auto 22px;
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  box-shadow: 0 3px 12px #08291e08;
+}
+.workbench .wb-compose:focus-within { border-color: var(--wb-green); }
+.workbench .wb-compose textarea, .workbench .wb-compose textarea:focus-visible {
+  padding: 2px 4px;
+  border: 0;
+  outline: 0;
+  font-size: 14px;
+  min-height: 48px;
+  max-height: 25dvh;
+  resize: none;
+  field-sizing: content;
+}
+.workbench .wb-attachment { margin-bottom: 10px; }
+.workbench .wb-attachment img { max-width: 100px; max-height: 69px; border-radius: 7px; }
+.workbench .wb-aside {
+  width: clamp(280px, 31%, 370px);
+  border-left: 1px solid var(--line);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: var(--panel);
+}
+.workbench .wb-aside-title { position: sticky; top: 0; padding: 12px 16px; background: var(--panel); z-index: 1; }
+.workbench .wb-settings { padding: 0 16px 16px; gap: 17px; }
+.workbench .wb-settings output { color: var(--wb-green); font-variant-numeric: tabular-nums; }
+.workbench .wb-history { padding: 0 10px 12px; gap: 5px; }
+.workbench .wb-history .wb-row { gap: 2px; }
+.workbench .wb-history-item { flex: 1; flex-direction: column; align-items: flex-start; text-align: left; padding: 9px; border-color: transparent; }
+.workbench .wb-history-item strong { max-width: 100%; text-overflow: ellipsis; overflow: hidden; }
+@container workbench (max-width: 720px) {
+  .workbench .wb-aside { position: absolute; inset: 0 0 0 auto; width: min(100%, 350px); box-shadow: -9px 0 22px #0a282011; }
+  .workbench .wb-compose { margin-bottom: 12px; }
+}
+@container workbench (max-width: 490px) {
+  .workbench .wb-chat-head { padding: 10px; }
+  .workbench .wb-chat-head .wb-push { width: 100%; gap: 4px; flex-wrap: wrap; }
+  .workbench .wb-chat-head button { padding-inline: 6px; flex: 1; }
+  .workbench .wb-compose .wb-row small { display: none; }
+  .workbench .wb-log { padding: 15px; }
+  .workbench .wb-turn .wb-glyph { display: none; }
+}
