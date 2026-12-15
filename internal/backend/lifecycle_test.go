@@ -76,6 +76,9 @@ func (f *simulatedColab) ListSessions(path, _ string) ([]cli.ParsedCliSession, e
 }
 func (f *simulatedColab) NewSession(name string, acc types.Accelerator, _ bool, path, _ string) error {
 	f.count++
+	if f.fail == "allocation" {
+		return cli.ClassifyCliFailure("", "[colab] Backend returned HTTP 503 while allocating "+string(acc)+".", 1)
+	}
 	ep := fmt.Sprintf("vm-%d", f.count)
 	f.events = append(f.events, "new "+ep)
 	f.config[name] = map[string]string{"name": name, "endpoint": ep}
@@ -272,6 +275,34 @@ func TestLifecycleConcurrentDeployment(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitForRun(t, b, f.runID, "ready")
+}
+
+func TestRetryAfterAllocationFailure(t *testing.T) {
+	f := newSimulation()
+	b := simulator(t, t.TempDir(), f)
+	gpu := types.AcceleratorL4
+	req := types.RunStartRequest{
+		PluginID:  "llama-cpp",
+		Provision: &types.ProvisionPatch{Accelerator: &gpu},
+		Inputs:    map[string]any{"repo": "test/model"},
+	}
+	f.fail = "allocation"
+	_, err := b.StartRun(req)
+	var failure *cli.ColabCliError
+	if !errors.As(err, &failure) || failure.Kind != cli.ErrAllocationRefused {
+		t.Fatalf("expected allocation failure, got %v", err)
+	}
+	snapshot := b.GetStateSnapshot()
+	if len(snapshot.Sessions) != 0 || len(snapshot.Runs) != 1 ||
+		snapshot.Runs[0].State != "failed" || !strings.Contains(snapshot.Runs[0].Message, "HTTP 503") {
+		t.Fatalf("unexpected state after failed allocation: %+v", snapshot.Runs)
+	}
+	f.fail = ""
+	run, err := b.StartRun(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForRun(t, b, run.RunID, "ready")
 }
 
 func TestCancelDeploymentDuringAllocation(t *testing.T) {
