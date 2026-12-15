@@ -31,6 +31,11 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Verify updater and recovery
+        run: |
+          bash -n deploy/install.sh
+          python3 -m unittest discover -s deploy
+
       - name: Build & verify embedded Web UI
         run: |
           pnpm --dir web install --frozen-lockfile
