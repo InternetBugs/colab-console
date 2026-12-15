@@ -17,6 +17,13 @@ min_vram_mib = 0
 high_mem = false
 
 [[inputs]]
+id = "alias"
+type = "text"
+[inputs.label]
+en = "API model name"
+"zh-CN" = "API 模型别名"
+
+[[inputs]]
 id = "repo"
 type = "hf-model"
 [inputs.label]

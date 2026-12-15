@@ -2319,8 +2319,35 @@ func (b *RealBackend) StartRun(req types.RunStartRequest) (types.PluginRun, erro
 		return types.PluginRun{}, err
 	}
 	sessionName := sess.Name
+	rec := b.runtimes[runtimeKey(sess.AccountID, sess.Endpoint)]
+	if rec != nil && rec.AwaitDrive {
+		autoCreatedSession = true
+		rec.AwaitDrive = false
+	}
+	needsSource, err := driveInputs(validated)
+	if err == nil && (needsSource || validated["drive_cache"] == true) {
+		err = b.EnsureDrive(sessionName)
+		if err != nil && req.FallbackDownload && !needsSource {
+			validated["drive_cache"] = false
+			err = nil
+		}
+	}
+	if err != nil {
+		if autoCreatedSession && rec != nil {
+			if errors.Is(err, driveRequired) {
+				rec.AwaitDrive = true
+				if saveErr := b.saveRuntimes(); saveErr == nil {
+					return types.PluginRun{}, fmt.Errorf("实例 %s 正在等待 Drive 授权，仍在计费。%w", sessionName, err)
+				} else {
+					err = errors.Join(err, saveErr)
+				}
+			}
+			err = errors.Join(err, b.releaseRuntime(sess.AccountID, sess.Endpoint, "准备 Drive 失败"))
+		}
+		return types.PluginRun{}, err
+	}
 	runID := "run-" + randHex(4)
-	if rec := b.runtimes[runtimeKey(sess.AccountID, sess.Endpoint)]; rec != nil {
+	if rec != nil {
 		rec.CurrentRun = runID
 		if autoCreatedSession {
 			rec.DeployingRun = runID
@@ -2767,7 +2794,7 @@ func (b *RealBackend) CancelRun(runID string) (types.AppStateSnapshot, error) {
 	if !liveRun(run.State) {
 		return b.GetStateSnapshot(), nil
 	}
-	if run.AutoCreatedSession {
+	if run.AutoCreatedSession && run.State != "ready" {
 		for _, s := range b.GetStateSnapshot().Sessions {
 			if s.AccountID == run.AccountID && s.Name == run.SessionName && s.ManagedByApp {
 				err := b.releaseRuntime(s.AccountID, s.Endpoint, "取消部署")

@@ -340,6 +340,7 @@ type HfRepoInspection struct {
 }
 
 type RunStartRequest struct {
+	FallbackDownload bool            `json:"fallbackDownload,omitempty"`
 	PluginID         string          `json:"pluginId"`
 	SessionName      string          `json:"sessionName,omitempty"`
 	AccountID        string          `json:"accountId,omitempty"`

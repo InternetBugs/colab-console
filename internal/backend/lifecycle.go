@@ -1,6 +1,7 @@
 package backend
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,6 +24,12 @@ type colabClient interface {
 	NewSession(string, types.Accelerator, bool, string, string) error
 	StopSession(string, string, string) error
 	ExecPython(string, string, string, string, map[string]string, int) (host.CommandResult, error)
+	ExecPythonContext(context.Context, string, string, string, string, map[string]string, int) (host.CommandResult, error)
+	MountDrive(string, string, cli.RunColabOptions) (string, error)
+	PendingDrive(string) (string, bool)
+	FinishDrive(string, bool) error
+	TransferFile(string, string, string, bool, cli.RunColabOptions) error
+	RemoveTempFile(string, string, cli.RunColabOptions)
 }
 
 var errDeploying = errors.New("已有部署任务进行中，请等待完成或先取消")
@@ -38,6 +45,7 @@ type runtimeRecord struct {
 	StartedAt    time.Time `json:"startedAt"`
 	StartBalance *float64  `json:"startBalance,omitempty"`
 	TrialBudget  float64   `json:"trialBudgetCu,omitempty"`
+	AwaitDrive   bool      `json:"awaitDrive,omitempty"`
 	Rate         float64   `json:"rate"`
 	SampledAt    time.Time `json:"sampledAt"`
 	RateEstimate float64   `json:"rateEstimate"`

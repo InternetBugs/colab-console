@@ -30,6 +30,7 @@ func DefaultSettings() types.AppSettings {
 		DefaultAutoStopMinutes: 120,
 		DefaultIdleStopMinutes: 30,
 		SpendCapCu:             20,
+		TrialBudgetCu:          10,
 		BalanceFloorCu:         30,
 		ExecutionTransport:     "auto",
 		OAuthClientPath:        "",

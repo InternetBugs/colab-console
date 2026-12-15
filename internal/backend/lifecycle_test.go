@@ -16,6 +16,7 @@ import (
 
 // No process execution, network, keyring or external CLI is used by these tests.
 type simulatedColab struct {
+	colabClient
 	account       string
 	balance, rate float64
 	config        map[string]map[string]string
@@ -289,7 +290,7 @@ func TestLifecycleRateAndReminders(t *testing.T) {
 	deadline := now.Unix() - 1
 	b := &RealBackend{settings: settings.DefaultSettings(), accounts: []types.AccountSummary{{Usage: &types.UsageSummary{Balance: 30}}}, sessions: []types.SessionInfo{{Watchdog: &types.WatchdogState{DeadlineEpoch: &deadline}, SpendEstimateCu: &rec.Spent}}}
 	b.evaluateCostGuardsLocked()
-	if len(b.costGuardAlerts) != 3 || b.settings.TrialBudgetCu != 0 || b.settings.DefaultIdleStopMinutes != 30 {
+	if len(b.costGuardAlerts) != 3 || b.settings.TrialBudgetCu != 10 || b.settings.DefaultIdleStopMinutes != 30 {
 		t.Fatal(b.costGuardAlerts)
 	}
 }

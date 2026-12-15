@@ -16,6 +16,30 @@ const driveRoot = "/content/drive/MyDrive/ColabStudio/"
 
 var driveRequired = errors.New("请在「Drive 缓存」选择当前会话，用同一个 Google 账号授权，点击「已授权，继续」后重试")
 
+func driveInputs(inputs map[string]any) (bool, error) {
+	if source, _ := inputs["drive_source"].(string); strings.TrimSpace(source) != "" {
+		return true, nil
+	}
+	for _, name := range []string{"models_json", "loras_json"} {
+		raw, _ := inputs[name].(string)
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		var files []struct {
+			Source string `json:"drive_source"`
+		}
+		if json.Unmarshal([]byte(raw), &files) != nil {
+			return false, errors.New("模型和 LoRA 文件需要 JSON 数组")
+		}
+		for _, file := range files {
+			if file.Source != "" {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
 type driveRequest struct {
 	Session   string          `json:"session"`
 	AccountID string          `json:"accountId"`
