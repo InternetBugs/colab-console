@@ -1,9 +1,11 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"regexp"
 	"sort"
 	"strconv"
@@ -23,6 +25,7 @@ const (
 	ErrNotEntitled       ErrorKind = "NotEntitled"
 	ErrAllocationRefused ErrorKind = "AllocationRefused"
 	ErrSshBusy           ErrorKind = "SshBusy"
+	ErrConnectionLost    ErrorKind = "ConnectionLost"
 	ErrSessionGone       ErrorKind = "SessionGone"
 	ErrOther             ErrorKind = "Other"
 )
@@ -45,6 +48,7 @@ var (
 	reAllocHTTP    = regexp.MustCompile(`(?i)Backend returned HTTP (502|503|504) while allocating`)
 	reAllocTimeout = regexp.MustCompile(`(?i)Allocation request for .+ timed out`)
 	reSshBusy      = regexp.MustCompile(`(?i)429|Already-active SSH session`)
+	reConnLost     = regexp.MustCompile(`(?m)^RuntimeError: Connection was lost\.\r?$`)
 	reSessionGone  = regexp.MustCompile(`(?i)appears to be lost|Session .+ not found|404|401`)
 )
 
@@ -119,6 +123,12 @@ func ClassifyCliFailure(stdout string, stderr string, exitCode int) *ColabCliErr
 		return &ColabCliError{
 			Kind:    ErrAuthRequired,
 			Message: "Colab CLI 未登录或令牌失效，请在账号页完成登录/授权",
+		}
+	}
+	if reConnLost.MatchString(stderr) {
+		return &ColabCliError{
+			Kind:    ErrConnectionLost,
+			Message: "与 Colab 实例的连接中断，请稍后重试。",
 		}
 	}
 	if match := reAllocHTTP.FindStringSubmatch(combined); match != nil {
@@ -204,12 +214,29 @@ func (c *Client) runColab(args []string, opts RunColabOptions) (host.CommandResu
 	if timeout <= 0 {
 		timeout = 60 * time.Second
 	}
-	res, err := c.host.RunCommand(bin, fullArgs, host.RunOptions{
-		Context:            opts.Context,
-		Stdin:              opts.Stdin,
-		Timeout:            timeout,
-		AbortOnStderrMatch: oauthPromptRe,
-	})
+	isExec := len(args) > 0 && args[0] == "exec"
+	command := host.RunOptions{
+		Context: opts.Context,
+		Stdin:   opts.Stdin,
+		Timeout: timeout,
+		AbortOnStderr: func(stderr []byte) int {
+			if oauthPromptRe.Match(stderr) {
+				return 401
+			}
+			// A failed kernel startup can leave the CLI's socket thread running.
+			// Require the CLI traceback before interrupting an active command.
+			if isExec && bytes.Contains(stderr, []byte("_execute_streaming")) && reConnLost.Match(stderr) {
+				return 1
+			}
+			return 0
+		},
+	}
+	// The local Jupyter client waits only 10s for a cold kernel's WebSocket.
+	// colab exec --timeout applies to messages after the connection opens.
+	if isExec && os.Getenv("REQUEST_TIMEOUT") == "" {
+		command.Env = map[string]string{"REQUEST_TIMEOUT": "30"}
+	}
+	res, err := c.host.RunCommand(bin, fullArgs, command)
 	if err != nil {
 		return host.CommandResult{}, err
 	}

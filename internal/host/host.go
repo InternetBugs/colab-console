@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -43,11 +42,12 @@ type CommandResult struct {
 }
 
 type RunOptions struct {
-	Context            context.Context
-	Stdin              string
-	Env                map[string]string
-	Timeout            time.Duration
-	AbortOnStderrMatch *regexp.Regexp
+	Context context.Context
+	Stdin   string
+	Env     map[string]string
+	Timeout time.Duration
+	// A nonzero result stops the child and becomes the command's exit code.
+	AbortOnStderr func([]byte) int
 }
 
 type HostToolchain struct {
@@ -556,8 +556,7 @@ func (h *HostToolchain) RunCommand(bin string, args []string, opts RunOptions) (
 	h.trackChild(cmd)
 
 	var stdoutBuf, stderrBuf bytes.Buffer
-	var abortedMu sync.Mutex
-	abortedByPattern := false
+	var abortCode int
 
 	var ioWG sync.WaitGroup
 	ioWG.Add(2)
@@ -574,14 +573,9 @@ func (h *HostToolchain) RunCommand(bin string, args []string, opts RunOptions) (
 			n, rerr := stderrPipe.Read(buf)
 			if n > 0 {
 				stderrBuf.Write(buf[:n])
-				if opts.AbortOnStderrMatch != nil {
-					abortedMu.Lock()
-					already := abortedByPattern
-					abortedMu.Unlock()
-					if !already && opts.AbortOnStderrMatch.Match(stderrBuf.Bytes()) {
-						abortedMu.Lock()
-						abortedByPattern = true
-						abortedMu.Unlock()
+				if opts.AbortOnStderr != nil && abortCode == 0 {
+					abortCode = opts.AbortOnStderr(stderrBuf.Bytes())
+					if abortCode != 0 {
 						h.KillChild(cmd)
 					}
 				}
@@ -622,10 +616,6 @@ func (h *HostToolchain) RunCommand(bin string, args []string, opts RunOptions) (
 	if err := ctx.Err(); err != nil {
 		return CommandResult{}, err
 	}
-	abortedMu.Lock()
-	wasAborted := abortedByPattern
-	abortedMu.Unlock()
-
 	if timedOut {
 		return CommandResult{
 			Stdout:   stdoutBuf.String(),
@@ -634,10 +624,8 @@ func (h *HostToolchain) RunCommand(bin string, args []string, opts RunOptions) (
 		}, nil
 	}
 
-	exitCode := 0
-	if wasAborted {
-		exitCode = 401
-	} else if waitErr != nil {
+	exitCode := abortCode
+	if exitCode == 0 && waitErr != nil {
 		exitCode = 1
 		if exitErr, ok := waitErr.(*exec.ExitError); ok {
 			exitCode = exitErr.ExitCode()
