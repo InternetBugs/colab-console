@@ -1,0 +1,6 @@
+import{c as u,j as n,X as m}from"./index-BH-73I3G.js";import{C as d}from"./circle-alert-BCD45wZ0.js";/**
+ * @license lucide-react v0.475.0 - ISC
+ *
+ * This source code is licensed under the ISC license.
+ * See the LICENSE file in the root directory of this source tree.
+ */const p=[["circle",{cx:"12",cy:"12",r:"10",key:"1mglay"}],["path",{d:"m9 12 2 2 4-4",key:"dzmm74"}]],x=u("CircleCheck",p);function y(){var t;return((t=crypto.randomUUID)==null?void 0:t.call(crypto))??`${Date.now()}-${Math.random().toString(36).slice(2)}`}function j(t){return t instanceof Error?t.message:String(t)}async function w(t,c="GET",e,i){const s=await fetch(`/api/${t}`,{method:c,signal:i,headers:e===void 0?void 0:{"Content-Type":"application/json"},body:JSON.stringify(e)});if(!s.ok){const o=await s.text();let r=o;try{const{error:a,message:l}=JSON.parse(o);r=(a==null?void 0:a.message)||a||l||o}catch{}throw new Error(r||`请求失败（HTTP ${s.status}）`)}return s}function C({error:t,message:c,close:e}){const i=t?d:x;return n.jsxs("div",{className:`wb-notice${t?" wb-error":""}`,role:t?"alert":"status",children:[n.jsx(i,{size:16}),n.jsx("span",{children:c}),e&&n.jsx("button",{type:"button",className:"wb-icon","aria-label":"关闭提示",onClick:e,children:n.jsx(m,{size:15})})]})}export{C as N,j as e,w as r,y as u};
