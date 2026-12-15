@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { api, pickText, type Accelerator, type AppStateSnapshot, type PluginManifest } from "../api";
 import type { Template } from "../console";
 import { GgufFit } from "./GgufFit";
+import { DriveCacheCheck } from "./DriveCacheCheck";
 import { Notice, errorText, uniqueId } from "./WorkbenchNotice";
 
 export const accelerators: Accelerator[] = ["T4", "L4", "A100", "H100", "G4", "NONE", "V5E1", "V6E1"];
@@ -197,7 +198,7 @@ export function TemplateEditor({ template, state, busy, error, close, save, depl
       if (handled.has("api_key")) delete values.api_key;
       const drive = String(values.drive_source ?? "").trim();
       if (/^(?:[/\\]|[a-z]:)|(?:^|[/\\])\.\.(?:[/\\]|$)/i.test(drive)) {
-        throw new Error("请使用 Drive 中的相对路径，例如 models/model.gguf。");
+        throw new Error("请填写相对于 ColabStudio/models 的路径，例如 model.gguf。");
       }
       if (source) values[source.id] = draft.repo.trim();
       if (values.drive_source !== undefined) values.drive_source = drive;
@@ -284,10 +285,15 @@ export function TemplateEditor({ template, state, busy, error, close, save, depl
               </label>
               <label>分支或版本（revision）<input value={draft.revision} placeholder="main" onChange={e => update({ revision: e.target.value })} /></label>
               <label>模型直链<input type="url" value={String(inputs.model_url ?? "")} placeholder="https://…" onChange={e => changeInput("model_url", e.target.value)} /></label>
-              <label>Drive 相对路径<input value={String(inputs.drive_source ?? "")} placeholder="models/model.gguf" onChange={e => changeInput("drive_source", e.target.value)} /></label>
+              <label>Drive 相对路径<input value={String(inputs.drive_source ?? "")} placeholder="model.gguf" onChange={e => changeInput("drive_source", e.target.value)} />
+                <small>相对于 ColabStudio/models 目录</small>
+              </label>
               <label className="wb-check"><input type="checkbox" checked={!!inputs.drive_cache} onChange={e => changeInput("drive_cache", e.target.checked)} />缓存模型到 Google Drive</label>
               <label className="wb-check"><input type="checkbox" checked={!!draft.fallbackDownload} onChange={e => update({ fallbackDownload: e.target.checked })} />挂载失败时允许直接下载</label>
             </div>
+            {(plugin?.id === "llama-cpp" || plugin?.id === "comfyui") &&
+              <DriveCacheCheck draft={draft} account={session ? state.accounts.find(a => a.id === session.accountId) : account}
+                selectAccount={setAccountId} />}
             {plugin?.id === "llama-cpp" && <GgufFit template={draft} hasToken={state.hasHfToken} update={update} />}
           </section>
           {plugin && <section className="wb-stack">
