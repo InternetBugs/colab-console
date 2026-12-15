@@ -328,29 +328,6 @@ func mountAPIRoutes(mux *http.ServeMux, b *backend.RealBackend) {
 		jsonResponse(w, http.StatusOK, b.CloseLocalTunnel(id))
 	})
 
-	mux.HandleFunc("POST /api/tunnels/public", func(w http.ResponseWriter, r *http.Request) {
-		var body struct {
-			SessionName string `json:"sessionName"`
-			VMPort      int    `json:"vmPort"`
-		}
-		if err := readJSONBody(r, &body, false); err != nil {
-			jsonErr(w, http.StatusBadRequest, err)
-			return
-		}
-		tun, err := b.OpenPublicTunnel(body.SessionName, body.VMPort)
-		if err != nil {
-			jsonErr(w, http.StatusBadRequest, err)
-			return
-		}
-		jsonResponse(w, http.StatusOK, tun)
-	})
-
-	mux.HandleFunc("DELETE /api/tunnels/public/{sessionName}/{vmPort}", func(w http.ResponseWriter, r *http.Request) {
-		sn, _ := url.PathUnescape(r.PathValue("sessionName"))
-		p, _ := strconv.Atoi(r.PathValue("vmPort"))
-		jsonResponse(w, http.StatusOK, b.ClosePublicTunnel(sn, p))
-	})
-
 	// Plugins & Hugging Face
 	mux.HandleFunc("GET /api/plugins", func(w http.ResponseWriter, _ *http.Request) {
 		jsonResponse(w, http.StatusOK, map[string]any{"plugins": b.ListPlugins()})
@@ -376,7 +353,7 @@ func mountAPIRoutes(mux *http.ServeMux, b *backend.RealBackend) {
 		q := r.URL.Query()
 		repo := q.Get("repo")
 		if repo == "" {
-			repo = "JonathanColetti/Qwen3.8-27B-Uncensored-GGUF"
+			repo = "unsloth/Qwen3.8-27B-GGUF"
 		}
 		quant := q.Get("quant")
 		if quant == "" {
@@ -430,6 +407,7 @@ func mountAPIRoutes(mux *http.ServeMux, b *backend.RealBackend) {
 			jsonErr(w, http.StatusBadRequest, err)
 			return
 		}
+		body.OpenPublicTunnel = false
 		run, err := b.StartRun(body)
 		if err != nil {
 			jsonErr(w, http.StatusBadRequest, err)
@@ -446,17 +424,6 @@ func mountAPIRoutes(mux *http.ServeMux, b *backend.RealBackend) {
 			return
 		}
 		jsonResponse(w, http.StatusOK, snap)
-	})
-
-	mux.HandleFunc("/api/runs/{runId}/proxy/{rest...}", func(w http.ResponseWriter, r *http.Request) {
-		runID, _ := url.PathUnescape(r.PathValue("runId"))
-		subPath := "/" + r.PathValue("rest")
-		b.ProxyRunRequest(w, r, runID, subPath)
-	})
-
-	mux.HandleFunc("/api/runs/{runId}/proxy", func(w http.ResponseWriter, r *http.Request) {
-		runID, _ := url.PathUnescape(r.PathValue("runId"))
-		b.ProxyRunRequest(w, r, runID, "/")
 	})
 
 	mux.HandleFunc("PATCH /api/settings", func(w http.ResponseWriter, r *http.Request) {

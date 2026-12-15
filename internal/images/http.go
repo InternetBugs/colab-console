@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -73,7 +74,7 @@ func (s *Service) submit(w http.ResponseWriter, r *http.Request, endpoint string
 		writeError(w, 400, "带参考图的请求请使用 /v1/images/edits")
 		return
 	}
-	t, status, err := s.enqueue(req.parameters, data)
+	t, status, err := s.enqueue(req.parameters, data, r.Header.Get("Authorization") != "")
 	if err != nil {
 		writeError(w, status, err.Error())
 		return
@@ -119,8 +120,11 @@ func (s *Service) submit(w http.ResponseWriter, r *http.Request, endpoint string
 }
 
 func origin(r *http.Request) string {
+	if base := strings.TrimRight(os.Getenv("CC_API_URL"), "/"); base != "" && !strings.HasPrefix(r.RequestURI, "/api/inference/") {
+		return base
+	}
 	scheme := "http"
-	if r.TLS != nil {
+	if r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https" {
 		scheme = "https"
 	}
 	base := scheme + "://" + r.Host

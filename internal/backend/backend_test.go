@@ -326,7 +326,7 @@ func TestRealBackendLifecycleHTTPAndMCP(t *testing.T) {
 			"FAKE_COLAB_API_ENABLED": "1",
 		},
 	})
-	app := server.New(server.Options{Host: host2, Port: 4780, AutoSync: false})
+	app := server.New(server.Options{EnableMCP: true, Host: host2, Port: 4780, AutoSync: false})
 	defer app.Dispose()
 	ts := httptest.NewServer(app.Handler)
 	defer ts.Close()

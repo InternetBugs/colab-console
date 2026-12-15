@@ -72,14 +72,13 @@ var mcpTools = []mcpToolDef{
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"plugin_id":          map[string]any{"type": "string", "enum": []string{"llama-cpp", "ollama", "vllm", "comfyui"}, "default": "llama-cpp"},
-				"repo":               map[string]any{"type": "string", "default": "JonathanColetti/Qwen3.8-27B-Uncensored-GGUF", "description": "Hugging Face repo for llama-cpp, or model id"},
-				"quant":              map[string]any{"type": "string", "default": "auto"},
-				"session_name":       map[string]any{"type": "string", "description": "Optional existing session name; provisions a new guarded GPU if omitted"},
-				"accelerator":        map[string]any{"type": "string", "enum": []string{"T4", "L4", "A100", "H100"}, "default": "A100"},
-				"min_vram_mib":       map[string]any{"type": "number", "default": 0},
-				"port":               map[string]any{"type": "number", "default": 8000},
-				"open_public_tunnel": map[string]any{"type": "boolean", "default": false},
+				"plugin_id":    map[string]any{"type": "string", "enum": []string{"llama-cpp", "ollama", "vllm", "comfyui"}, "default": "llama-cpp"},
+				"repo":         map[string]any{"type": "string", "default": "JonathanColetti/Qwen3.8-27B-Uncensored-GGUF", "description": "Hugging Face repo for llama-cpp, or model id"},
+				"quant":        map[string]any{"type": "string", "default": "auto"},
+				"session_name": map[string]any{"type": "string", "description": "Optional existing session name; provisions a new guarded GPU if omitted"},
+				"accelerator":  map[string]any{"type": "string", "enum": []string{"T4", "L4", "A100", "H100"}, "default": "A100"},
+				"min_vram_mib": map[string]any{"type": "number", "default": 0},
+				"port":         map[string]any{"type": "number", "default": 8000},
 			},
 		},
 	},
@@ -279,7 +278,6 @@ func mountMCPRoutes(mux *http.ServeMux, b *backend.RealBackend) {
 					Provision:        &types.ProvisionPatch{Accelerator: &acc, MinVramMib: &mv},
 					Inputs:           inputs,
 					AutoForwardLocal: &autoFwd,
-					OpenPublicTunnel: argBool(args, "open_public_tunnel", false),
 				})
 			default:
 				rpcErr(-32601, fmt.Sprintf("Unknown tool: %s", name))

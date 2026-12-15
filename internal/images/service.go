@@ -33,6 +33,7 @@ func (j job) active() bool {
 
 type task struct {
 	job
+	input   parameters
 	target  Target
 	cancel  context.CancelFunc
 	done    chan struct{}
@@ -76,7 +77,7 @@ func (s *Service) SetLimits(concurrency int, retentionDays int) {
 	s.scheduleLocked()
 }
 
-func (s *Service) enqueue(params parameters, data []byte) (*task, int, error) {
+func (s *Service) enqueue(params parameters, data []byte, redact bool) (*task, int, error) {
 	if s.resolve == nil {
 		return nil, http.StatusServiceUnavailable, errors.New("图片服务尚未配置")
 	}
@@ -101,7 +102,12 @@ func (s *Service) enqueue(params parameters, data []byte) (*task, int, error) {
 	}
 	t := &task{
 		job:    job{ID: id, Params: params, Edit: reference != "", Status: "queued", Created: time.Now().Unix()},
+		input:  params,
 		target: target, done: make(chan struct{}),
+	}
+	if redact {
+		t.Params.Prompt = ""
+		t.Params.NegativePrompt = ""
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -169,7 +175,18 @@ func (s *Service) markBusy(session string, active bool) {
 
 func (s *Service) run(ctx context.Context, t *task) {
 	s.markBusy(t.target.Session, true)
-	files, err := s.process(ctx, t)
+	started := time.Now()
+	var files []string
+	var err error
+	if t.target.Begin != nil {
+		err = t.target.Begin()
+	}
+	if err == nil {
+		files, err = s.process(ctx, t)
+	}
+	if t.target.Complete != nil && err == nil {
+		t.target.Complete(time.Since(started), len(files))
+	}
 	s.markBusy(t.target.Session, false)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -185,6 +202,7 @@ func (s *Service) run(ctx context.Context, t *task) {
 func (s *Service) finishLocked(t *task, files []string, err error) {
 	t.Finished, t.Stage = time.Now().Unix(), ""
 	t.target = Target{}
+	t.input = parameters{}
 	t.cancel = nil
 	if t.Edit {
 		os.Remove(filepath.Join(s.dir, t.ID+".input"))
@@ -228,7 +246,7 @@ func (s *Service) process(ctx context.Context, t *task) ([]string, error) {
 	}
 	var files []string
 	remaining := int64(maxBatch)
-	p := t.Params
+	p := t.input
 	for i := 0; i < p.N; i++ {
 		progress("generating", i)
 		img, err := t.target.generate(ctx, p, reference)

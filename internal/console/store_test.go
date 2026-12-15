@@ -44,7 +44,7 @@ func TestBalanceIsAccountWide(t *testing.T) {
 	if err := s.Record(Deployment{ID: "run1"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Usage("a", "run1", 4, 10, time.Second, false); err != nil {
+	if err := s.Usage("a", "run1", 4, 10, time.Second, 0); err != nil {
 		t.Fatal(err)
 	}
 	data, err := s.Stats()

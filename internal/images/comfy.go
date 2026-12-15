@@ -19,6 +19,8 @@ import (
 // Target describes a resolved ComfyUI endpoint and its API-format prompt graphs.
 type Target struct {
 	URL, Alias, Session    string
+	Begin                  func() error
+	Complete               func(time.Duration, int)
 	Workflow, EditWorkflow json.RawMessage
 	Mapping, EditMapping   map[string]string
 	Client                 *http.Client

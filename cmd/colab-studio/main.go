@@ -17,7 +17,7 @@ import (
 	"github.com/echohuhu/colab-studio/internal/server"
 )
 
-const Version = "0.1.0"
+var Version = "dev"
 
 func defaultPort() int {
 	if p := os.Getenv("PORT"); p != "" {
@@ -30,50 +30,67 @@ func defaultPort() int {
 
 func main() {
 	var port int
-	var listenHost string
-	var showVersion bool
-
-	flag.IntVar(&port, "port", defaultPort(), "HTTP port to listen on")
-	flag.IntVar(&port, "p", defaultPort(), "HTTP port to listen on (shorthand)")
-	flag.StringVar(&listenHost, "host", "127.0.0.1", "Host interface to bind")
-	flag.BoolVar(&showVersion, "version", false, "Print version and exit")
+	flag.IntVar(&port, "port", defaultPort(), "First loopback port (console, API, ComfyUI)")
+	flag.IntVar(&port, "p", defaultPort(), "First loopback port")
+	host := flag.String("host", "127.0.0.1", "Loopback address")
+	version := flag.Bool("version", false, "Print version and exit")
+	mcp := flag.Bool("mcp", os.Getenv("CC_ENABLE_MCP") == "1", "Enable local MCP")
 	flag.Parse()
-
-	if showVersion {
-		fmt.Printf("colab-studio %s (Go)\n", Version)
+	if *version {
+		fmt.Printf("colab-console %s\n", Version)
 		return
 	}
+	if *host == "localhost" {
+		*host = "127.0.0.1"
+	}
+	if !net.ParseIP(*host).IsLoopback() || port < 1 || port > 65533 {
+		log.Fatal("请使用回环地址和有效的起始端口")
+	}
+	if err := serve(*host, port, *mcp); err != nil {
+		log.Fatal(err)
+	}
+}
 
-	addr := net.JoinHostPort(listenHost, strconv.Itoa(port))
-	ln, err := net.Listen("tcp", addr)
+func serve(host string, port int, mcp bool) error {
+	var listeners [3]net.Listener
+	for i := range listeners {
+		ln, err := net.Listen("tcp", net.JoinHostPort(host, strconv.Itoa(port+i)))
+		if err != nil {
+			return err
+		}
+		defer ln.Close()
+		listeners[i] = ln
+	}
+	app, err := server.Open(server.Options{Port: port, AutoSync: true, EnableMCP: mcp, Version: Version})
 	if err != nil {
-		log.Fatalf("[colab-studio] failed to bind %s: %v", addr, err)
+		return err
 	}
-
-	app := server.New(server.Options{
-		Port:     port,
-		AutoSync: true,
-	})
-
-	httpSrv := &http.Server{
-		Handler: app.Handler,
+	defer app.Dispose()
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+	var servers []*http.Server
+	failures := make(chan error, len(listeners))
+	for i, handler := range []http.Handler{app.Handler, app.API, app.Comfy} {
+		srv := &http.Server{Handler: handler, ReadHeaderTimeout: 12 * time.Second, IdleTimeout: 90 * time.Second, BaseContext: func(net.Listener) context.Context { return ctx }}
+		servers = append(servers, srv)
+		log.Printf("%s http://%s", []string{"Colab Console", "API", "ComfyUI"}[i], listeners[i].Addr())
+		go func() {
+			if err := srv.Serve(listeners[i]); !errors.Is(err, http.ErrServerClosed) {
+				failures <- err
+			}
+		}()
 	}
-
-	fmt.Printf("[colab-studio] listening at http://%s (mode=real, mcp=http://%s/mcp)\n", addr, addr)
-
-	sigCh := make(chan os.Signal, 2)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-
-	go func() {
-		<-sigCh
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = httpSrv.Shutdown(ctx)
-		app.Dispose()
-	}()
-
-	if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		app.Dispose()
-		log.Fatalf("[colab-studio] server error: %v", err)
+	select {
+	case <-ctx.Done():
+	case err = <-failures:
+		cancel()
 	}
+	shutdown, stop := context.WithTimeout(context.Background(), 8*time.Second)
+	defer stop()
+	for _, srv := range servers {
+		if srv.Shutdown(shutdown) != nil {
+			_ = srv.Close()
+		}
+	}
+	return err
 }

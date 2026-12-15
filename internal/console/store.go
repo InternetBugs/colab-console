@@ -218,7 +218,7 @@ func (s *Store) RecordBalance(account, fetched string, balance float64) error {
 	return tx.Commit()
 }
 
-func (s *Store) Usage(account, run string, prompt, generated int64, elapsed time.Duration, image bool) error {
+func (s *Store) Usage(account, run string, prompt, generated int64, elapsed time.Duration, images int) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -231,8 +231,8 @@ func (s *Store) Usage(account, run string, prompt, generated int64, elapsed time
 	if err != nil {
 		return err
 	}
-	if image {
-		_, err = tx.Exec("UPDATE deployments SET images=images+1,image_ms=image_ms+? WHERE id=?", elapsed.Milliseconds(), run)
+	if images > 0 {
+		_, err = tx.Exec("UPDATE deployments SET images=images+?,image_ms=image_ms+? WHERE id=?", images, elapsed.Milliseconds(), run)
 	} else if generated > 0 {
 		_, err = tx.Exec("UPDATE deployments SET tokens=tokens+?,duration_ms=duration_ms+? WHERE id=?", generated, elapsed.Milliseconds(), run)
 	}
