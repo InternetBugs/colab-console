@@ -6,6 +6,8 @@ import "os/exec"
 
 func setProcessGroup(_ *exec.Cmd) {}
 
+func detachTerminal(_ *exec.Cmd) {}
+
 func killProcessTree(cmd *exec.Cmd) {
 	if cmd == nil || cmd.Process == nil {
 		return

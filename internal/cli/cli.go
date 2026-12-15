@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/echohuhu/colab-studio/internal/host"
@@ -152,11 +153,13 @@ func ClassifyCliFailure(stdout string, stderr string, exitCode int) *ColabCliErr
 }
 
 type Client struct {
-	host *host.HostToolchain
+	host    *host.HostToolchain
+	driveMu sync.Mutex
+	mounts  map[string]*driveMount
 }
 
 func NewClient(h *host.HostToolchain) *Client {
-	return &Client{host: h}
+	return &Client{host: h, mounts: make(map[string]*driveMount)}
 }
 
 type RunColabOptions struct {
@@ -164,6 +167,17 @@ type RunColabOptions struct {
 	OAuthClientPath string
 	Stdin           string
 	Timeout         time.Duration
+}
+
+func colabArgs(args []string, opts RunColabOptions) []string {
+	var fullArgs []string
+	if opts.OAuthClientPath != "" {
+		fullArgs = append(fullArgs, "-c", opts.OAuthClientPath)
+	}
+	if opts.ConfigPath != "" {
+		fullArgs = append(fullArgs, "--config", opts.ConfigPath)
+	}
+	return append(fullArgs, args...)
 }
 
 func (c *Client) runColab(args []string, opts RunColabOptions) (host.CommandResult, error) {
@@ -174,14 +188,7 @@ func (c *Client) runColab(args []string, opts RunColabOptions) (host.CommandResu
 			Message: "未找到 colab CLI，请先点击安装 google-colab-cli",
 		}
 	}
-	var fullArgs []string
-	if opts.OAuthClientPath != "" {
-		fullArgs = append(fullArgs, "-c", opts.OAuthClientPath)
-	}
-	if opts.ConfigPath != "" {
-		fullArgs = append(fullArgs, "--config", opts.ConfigPath)
-	}
-	fullArgs = append(fullArgs, args...)
+	fullArgs := colabArgs(args, opts)
 
 	timeout := opts.Timeout
 	if timeout <= 0 {

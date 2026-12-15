@@ -475,13 +475,23 @@ func (h *HostToolchain) KillChild(cmd *exec.Cmd) {
 }
 
 func (h *HostToolchain) SpawnManaged(bin string, args []string, envOverrides map[string]string) (*exec.Cmd, io.WriteCloser, io.ReadCloser, io.ReadCloser, error) {
+	return h.spawn(bin, args, envOverrides, setProcessGroup)
+}
+
+// Drive authorization reads /dev/tty before stdin. Detach the child so that
+// the browser can acknowledge the prompt even when Studio runs in a terminal.
+func (h *HostToolchain) SpawnInteractiveCLI(bin string, args []string) (*exec.Cmd, io.WriteCloser, io.ReadCloser, io.ReadCloser, error) {
+	return h.spawn(bin, args, map[string]string{"PYTHONUNBUFFERED": "1"}, detachTerminal)
+}
+
+func (h *HostToolchain) spawn(bin string, args []string, envOverrides map[string]string, configure func(*exec.Cmd)) (*exec.Cmd, io.WriteCloser, io.ReadCloser, io.ReadCloser, error) {
 	cmd := exec.Command(bin, args...)
 	env, err := h.commandEnv(envOverrides)
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
 	cmd.Env = env
-	setProcessGroup(cmd)
+	configure(cmd)
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
